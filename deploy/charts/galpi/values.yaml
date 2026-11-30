@@ -9,6 +9,7 @@ artifact:
   port: 8101
   rhizaDir: /data/rhiza
   objectConfigMap: ""
+  objectSecret: ""
   objectConfigKey: object-store.json
   objectPrefix: ""
   caConfigMap: ""

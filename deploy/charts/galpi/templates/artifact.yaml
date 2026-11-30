@@ -1,4 +1,9 @@
 {{- if .Values.enabled }}
+{{- $objectConfigMap := .Values.artifact.objectConfigMap | default "" }}
+{{- $objectSecret := .Values.artifact.objectSecret | default "" }}
+{{- if not (ne (empty $objectConfigMap) (empty $objectSecret)) }}
+{{- fail "exactly one of artifact.objectConfigMap or artifact.objectSecret must be nonempty when enabled" }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -106,8 +111,13 @@ spec:
         - name: data
           emptyDir: {}
         - name: rhiza-object-config
+          {{- if $objectSecret }}
+          secret:
+            secretName: {{ $objectSecret }}
+          {{- else }}
           configMap:
-            name: {{ .Values.artifact.objectConfigMap }}
+            name: {{ $objectConfigMap }}
+          {{- end }}
             items:
               - key: {{ .Values.artifact.objectConfigKey }}
                 path: object-store.json
