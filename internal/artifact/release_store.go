@@ -41,15 +41,16 @@ type ArtifactReleaseActivation struct {
 // artifactReleaseStore stores immutable release manifests and a CAS-protected
 // active release for each workspace and collection.
 type artifactReleaseStore struct {
-	artifacts artifactStore
-	index     *rhizaStore
-	objects   revisionObjects
-	nodeID    string
-	mu        sync.Mutex
-	uncertain error
-	pending   *pendingArtifactRelease
-	execute   func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
-	resolve   func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
+	artifacts               artifactStore
+	index                   *rhizaStore
+	objects                 revisionObjects
+	nodeID                  string
+	mu                      sync.Mutex
+	uncertain               error
+	pending                 *pendingArtifactRelease
+	pendingExecutionStarted bool
+	execute                 func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
+	resolve                 func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
 }
 
 type pendingArtifactRelease struct {
@@ -105,7 +106,11 @@ func canonicalRelease(workspace, collection string, release artifactReleaseManif
 		return artifactReleaseManifest{}, "", errors.New("invalid artifact release input")
 	}
 	release.Workspace, release.Collection = workspace, collection
-	refs := append([]ArtifactReleaseReference(nil), release.References...)
+	var refs []ArtifactReleaseReference
+	if release.References != nil {
+		refs = make([]ArtifactReleaseReference, len(release.References))
+		copy(refs, release.References)
+	}
 	sort.Slice(refs, func(i, j int) bool { return refs[i].Name < refs[j].Name })
 	for i, ref := range refs {
 		if !artifactIdentifier.MatchString(ref.Name) || len(ref.Revision) != 64 || (i > 0 && refs[i-1].Name == ref.Name) {
@@ -134,6 +139,23 @@ func (s *artifactReleaseStore) CreateRelease(ctx context.Context, workspace, col
 	release, manifest, err := canonicalRelease(workspace, collection, release)
 	if err != nil {
 		return artifactReleaseManifest{}, err
+	}
+	// Older empty manifests persisted references as null. Treat an identical
+	// empty retry as the same immutable release without changing stored bytes.
+	if release.References != nil && len(release.References) == 0 {
+		rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, Args: []any{workspace, collection, release.ID}, Consistency: s.index.readConsistency()})
+		if err != nil {
+			return artifactReleaseManifest{}, err
+		}
+		if len(rows.Rows) == 1 && len(rows.Rows[0]) == 1 {
+			if raw, ok := rows.Rows[0][0].(string); ok {
+				var prior artifactReleaseManifest
+				if json.Unmarshal([]byte(raw), &prior) == nil && prior.ID == release.ID && prior.Workspace == workspace && prior.Collection == collection && prior.References == nil {
+					prior.References = []ArtifactReleaseReference{}
+					return prior, nil
+				}
+			}
+		}
 	}
 	for _, ref := range release.References {
 		if _, _, err := s.artifacts.read(ctx, workspace, collection, ref.Name, ref.Revision); err != nil {
@@ -265,10 +287,30 @@ func (s *artifactReleaseStore) executeConfirmed(ctx context.Context, pending pen
 		return rhiza.ExecuteResponse{}, errors.New("artifact release intent exceeds limit")
 	}
 	key := revisionHash([]byte(pending.Request.RequestID))
+	digest, found, err := journalReceipt(ctx, s.index, artifactReleasePendingKind, key)
+	if err != nil {
+		return rhiza.ExecuteResponse{}, err
+	}
+	if found {
+		if digest != revisionHash(data) {
+			return rhiza.ExecuteResponse{}, errRevisionConflict
+		}
+		// A receipt records a proven outcome, which may be a conflict. Query
+		// canonical state rather than executing the same ID with new contents.
+		result := rhiza.ExecuteResponse{Status: rhiza.MutationCommitted}
+		if pending.Manifest != "" {
+			_, err = s.releaseAfterMutation(ctx, pending.Workspace, pending.Collection, pending.ReleaseID, pending.Manifest, result)
+		} else {
+			_, err = s.activationAfterMutation(ctx, pending.Workspace, pending.Collection, pending.Operation, pending.ReleaseID, pending.ExpectedGeneration, result)
+		}
+		return result, err
+	}
 	s.pending = &pending
+	s.pendingExecutionStarted = false
 	defer func() {
 		if s.uncertain == nil {
 			s.pending = nil
+			s.pendingExecutionStarted = false
 		}
 	}()
 	if err := s.objects.PutIfAbsent(ctx, artifactReleasePendingKind+"/"+key, data); err != nil {
@@ -279,6 +321,7 @@ func (s *artifactReleaseStore) executeConfirmed(ctx context.Context, pending pen
 		s.uncertain = fmt.Errorf("write durable pending artifact release: %w", err)
 		return rhiza.ExecuteResponse{}, s.uncertain
 	}
+	s.pendingExecutionStarted = true
 	result, executeErr := s.execute(ctx, pending.Request)
 	if executeErr != nil || result.Status != rhiza.MutationCommitted {
 		if executeErr != nil {
@@ -303,7 +346,11 @@ func (s *artifactReleaseStore) markResolved(ctx context.Context, pending pending
 	if err != nil {
 		return err
 	}
-	return s.objects.PutIfAbsent(ctx, artifactReleaseResolvedKind+"/"+revisionHash([]byte(pending.Request.RequestID)), data)
+	key := revisionHash([]byte(pending.Request.RequestID))
+	if err := s.objects.PutIfAbsent(ctx, artifactReleaseResolvedKind+"/"+key, data); err != nil {
+		return err
+	}
+	return compactResolvedJournal(ctx, s.index, s.objects, artifactReleasePendingKind, artifactReleaseResolvedKind, key, data)
 }
 
 func (s *artifactReleaseStore) confirmAndMarkResolved(ctx context.Context, pending pendingArtifactRelease, receipt rhiza.ExecuteResponse) error {
@@ -346,7 +393,12 @@ func (s *artifactReleaseStore) recoverDurable(ctx context.Context) error {
 	for _, key := range resolved {
 		done[key] = true
 	}
+	seen := make(map[string]bool, len(pending))
 	for _, key := range pending {
+		if seen[key] {
+			return errors.New("duplicate pending artifact release")
+		}
+		seen[key] = true
 		data, err := s.objects.Get(ctx, artifactReleasePendingKind+"/"+key)
 		if err != nil {
 			return fmt.Errorf("read pending artifact release: %w", err)
@@ -363,6 +415,9 @@ func (s *artifactReleaseStore) recoverDurable(ctx context.Context) error {
 			if err != nil || !reflect.DeepEqual(data, completion) {
 				return errors.New("invalid durable resolved artifact release")
 			}
+			if err := compactResolvedJournal(ctx, s.index, s.objects, artifactReleasePendingKind, artifactReleaseResolvedKind, key, data); err != nil {
+				return fmt.Errorf("compact resolved artifact release: %w", err)
+			}
 			continue
 		}
 		if err := s.resolvePending(ctx, item); err != nil && !errors.Is(err, errRevisionConflict) {
@@ -370,17 +425,30 @@ func (s *artifactReleaseStore) recoverDurable(ctx context.Context) error {
 		}
 	}
 	for key := range done {
-		found := false
-		for _, pendingKey := range pending {
-			if pendingKey == key {
-				found = true
-				break
-			}
+		if seen[key] {
+			continue
 		}
-		if !found {
-			return errors.New("resolved artifact release has no pending intent")
+		data, err := s.objects.Get(ctx, artifactReleaseResolvedKind+"/"+key)
+		if err != nil {
+			return fmt.Errorf("read orphaned resolved artifact release: %w", err)
 		}
+		var item pendingArtifactRelease
+		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+			return errors.New("invalid orphaned resolved artifact release")
+		}
+		if err := validatePendingArtifactRelease(item); err != nil {
+			return err
+		}
+		digest, found, err := journalReceipt(ctx, s.index, artifactReleasePendingKind, key)
+		if err != nil {
+			return err
+		}
+		if !found || digest != revisionHash(data) {
+			return errors.New("resolved artifact release has no pending intent or matching receipt")
+		}
+		deleteResolvedJournal(ctx, s.objects, artifactReleasePendingKind, artifactReleaseResolvedKind, key)
 	}
+
 	return nil
 }
 
@@ -398,9 +466,28 @@ func (s *artifactReleaseStore) resolvePending(ctx context.Context, pending pendi
 		return fmt.Errorf("resolve artifact release mutation: %w", err)
 	}
 	if resolved.State != network.ResolveExecuteRetained || resolved.Durability != network.ResolveExecuteDurabilityConfirmed || resolved.Receipt == nil || resolved.Receipt.Status != rhiza.MutationCommitted {
+		if resolved.State == network.ResolveExecuteUnknownOrExpired {
+			return s.retryExpiredPending(ctx, pending)
+		}
 		return errors.New("artifact release mutation uncertain: request not durably confirmed")
 	}
 	return s.confirmAndMarkResolved(ctx, pending, rhiza.ExecuteResponse{Status: resolved.Receipt.Status, RowsAffected: resolved.Receipt.RowsAffected})
+}
+
+// retryExpiredPending replays the exact durable request. The canonical state
+// check in confirmAndMarkResolved prevents an acknowledgement without proof.
+func (s *artifactReleaseStore) retryExpiredPending(ctx context.Context, pending pendingArtifactRelease) error {
+	if s.execute == nil {
+		return errors.New("artifact release mutation uncertain: executor unavailable")
+	}
+	result, err := s.execute(ctx, pending.Request)
+	if err != nil {
+		return fmt.Errorf("retry expired artifact release mutation: %w", err)
+	}
+	if result.Status != rhiza.MutationCommitted {
+		return fmt.Errorf("artifact release mutation uncertain: retry status %q", result.Status)
+	}
+	return s.confirmAndMarkResolved(ctx, pending, result)
 }
 
 func (s *artifactReleaseStore) ready(ctx context.Context) error {
@@ -409,6 +496,18 @@ func (s *artifactReleaseStore) ready(ctx context.Context) error {
 	}
 	if s.pending == nil {
 		return fmt.Errorf("%w: pending artifact release intent unavailable", s.uncertain)
+	}
+	if err := validatePendingArtifactRelease(*s.pending); err != nil {
+		return fmt.Errorf("%w: %v", s.uncertain, err)
+	}
+	if !s.pendingExecutionStarted {
+		if err := s.resumeUnstartedPending(ctx, *s.pending); err != nil {
+			if errors.Is(err, errRevisionConflict) {
+				return err
+			}
+			return fmt.Errorf("%w: %v", s.uncertain, err)
+		}
+		return nil
 	}
 	data, err := s.objects.Get(ctx, artifactReleasePendingKind+"/"+revisionHash([]byte(s.pending.Request.RequestID)))
 	if err != nil || len(data) > 64<<10 {
@@ -425,12 +524,59 @@ func (s *artifactReleaseStore) ready(ctx context.Context) error {
 		if errors.Is(err, errRevisionConflict) {
 			s.uncertain = nil
 			s.pending = nil
+			s.pendingExecutionStarted = false
 			return err
 		}
 		return fmt.Errorf("%w: %v", s.uncertain, err)
 	}
 	s.uncertain = nil
 	s.pending = nil
+	s.pendingExecutionStarted = false
+	return nil
+}
+
+// resumeUnstartedPending persists the exact intent before it can execute.
+func (s *artifactReleaseStore) resumeUnstartedPending(ctx context.Context, pending pendingArtifactRelease) error {
+	data, err := json.Marshal(pending)
+	if err != nil || len(data) > 64<<10 {
+		return errors.New("invalid durable pending artifact release")
+	}
+	key := artifactReleasePendingKind + "/" + revisionHash([]byte(pending.Request.RequestID))
+	if err := s.objects.PutIfAbsent(ctx, key, data); err != nil {
+		existing, readErr := s.objects.Get(ctx, key)
+		if readErr != nil {
+			return fmt.Errorf("write durable pending artifact release: %w", err)
+		}
+		if !bytes.Equal(existing, data) {
+			return errRevisionConflict
+		}
+	}
+	if s.execute == nil {
+		return errors.New("artifact release mutation uncertain: executor unavailable")
+	}
+	s.pendingExecutionStarted = true
+	result, err := s.execute(ctx, pending.Request)
+	if err != nil {
+		s.uncertain = fmt.Errorf("artifact release mutation uncertain: %w", err)
+		return s.uncertain
+	}
+	if result.Status != rhiza.MutationCommitted {
+		s.uncertain = fmt.Errorf("artifact release mutation uncertain: status %q", result.Status)
+		return s.uncertain
+	}
+	if err := s.confirmAndMarkResolved(ctx, pending, result); err != nil {
+		if errors.Is(err, errRevisionConflict) {
+			s.uncertain = nil
+			s.pending = nil
+			s.pendingExecutionStarted = false
+			return err
+		}
+		s.uncertain = err
+		return err
+	}
+	s.uncertain = nil
+	s.pending = nil
+	s.pendingExecutionStarted = false
 	return nil
 }
 
@@ -551,4 +697,39 @@ func (s *artifactReleaseStore) ActivationHistory(ctx context.Context, workspace,
 		history = append(history, ArtifactReleaseActivation{ReleaseID: id, Generation: generation, Operation: op})
 	}
 	return history, nil
+}
+
+// ActivationHistoryPage returns successful activations after generation.
+func (s *artifactReleaseStore) ActivationHistoryPage(ctx context.Context, workspace, collection string, after int64, limit int) ([]ArtifactReleaseActivation, int64, error) {
+	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) || after < 0 || limit < 1 || limit > 100 {
+		return nil, 0, errors.New("invalid artifact release history page")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT release_id, generation, operation FROM galpi_artifact_release_history WHERE workspace=? AND collection=? AND generation > ? ORDER BY generation LIMIT ?`, Args: []any{workspace, collection, after, limit + 1}, Consistency: s.index.readConsistency()})
+	if err != nil {
+		return nil, 0, err
+	}
+	history := make([]ArtifactReleaseActivation, 0, len(rows.Rows))
+	for _, row := range rows.Rows {
+		if len(row) != 3 {
+			return nil, 0, errors.New("invalid artifact release history record")
+		}
+		id, okID := row[0].(string)
+		generation, okGeneration := row[1].(int64)
+		op, okOperation := row[2].(string)
+		if !okID || !okGeneration || !okOperation || strings.TrimSpace(op) == "" {
+			return nil, 0, errors.New("invalid artifact release history record")
+		}
+		history = append(history, ArtifactReleaseActivation{ReleaseID: id, Generation: generation, Operation: op})
+	}
+	next := int64(0)
+	if len(history) > limit {
+		history = history[:limit]
+		next = history[len(history)-1].Generation
+	}
+	return history, next, nil
 }

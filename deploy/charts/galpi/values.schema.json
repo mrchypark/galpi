@@ -26,6 +26,14 @@
         "caConfigMap": {"type": "string"}
       }
     },
+    "startupProbe": {
+      "type": "object",
+      "required": ["periodSeconds", "failureThreshold"],
+      "properties": {
+        "periodSeconds": {"type": "integer", "minimum": 1},
+        "failureThreshold": {"type": "integer", "minimum": 1}
+      }
+    },
     "resources": {"type": "object"},
     "nodeSelector": {"type": "object"},
     "tolerations": {"type": "array"},

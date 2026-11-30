@@ -83,8 +83,8 @@ spec:
             httpGet:
               path: /readyz
               port: http
-            periodSeconds: 3
-            failureThreshold: 60
+            periodSeconds: {{ .Values.startupProbe.periodSeconds }}
+            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

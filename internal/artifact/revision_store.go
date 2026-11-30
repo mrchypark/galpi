@@ -31,6 +31,7 @@ type revisionObjects interface {
 	PutIfAbsent(context.Context, string, []byte) error
 	Get(context.Context, string) ([]byte, error)
 	List(context.Context, string) ([]string, error)
+	Delete(context.Context, string) error
 }
 
 type revisionStore struct {
@@ -41,8 +42,11 @@ type revisionStore struct {
 	mu        sync.Mutex
 	uncertain error
 	pending   *pendingRevision
-	execute   func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
-	resolve   func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
+	// pendingBeforeExecute is true only while Append has not called execute.
+	// A failed intent write can be retried safely with the same immutable bytes.
+	pendingBeforeExecute bool
+	execute              func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
+	resolve              func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
 }
 
 type pendingRevision struct {
@@ -71,6 +75,9 @@ func newRevisionStoreWithResolver(ctx context.Context, index *rhizaStore, object
 		nodeID = rhizaNodeID
 	}
 	store := &revisionStore{index: index, objects: objects, outbox: newRhizaOutboxStore(index), nodeID: nodeID, execute: index.db.Execute, resolve: resolve}
+	if err := ensureJournalReceipts(ctx, index); err != nil {
+		return nil, err
+	}
 	if err := store.recoverDurable(ctx); err != nil {
 		return nil, err
 	}
@@ -190,7 +197,11 @@ func (s *revisionStore) markResolved(ctx context.Context, pending pendingRevisio
 	if err != nil {
 		return err
 	}
-	return s.objects.PutIfAbsent(ctx, "resolved/"+revisionHash([]byte(pending.Request.RequestID)), data)
+	key := revisionHash([]byte(pending.Request.RequestID))
+	if err := s.objects.PutIfAbsent(ctx, "resolved/"+key, data); err != nil {
+		return err
+	}
+	return compactResolvedJournal(ctx, s.index, s.objects, "pending", "resolved", key, data)
 }
 
 func (s *revisionStore) recoverDurable(ctx context.Context) error {
@@ -204,6 +215,13 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 	}
 	done := make(map[string]bool, len(resolved))
 	for _, key := range resolved {
+		if key == journalFenceKey {
+			data, err := s.objects.Get(ctx, "resolved/"+key)
+			if err != nil || !bytes.Equal(data, journalFenceData) {
+				return errors.New("invalid journal format fence")
+			}
+			continue
+		}
 		if done[key] {
 			return errors.New("duplicate resolved revision")
 		}
@@ -233,6 +251,9 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			if err != nil || !bytes.Equal(data, completion) {
 				return errors.New("invalid durable resolved revision")
 			}
+			if err := compactResolvedJournal(ctx, s.index, s.objects, "pending", "resolved", key, data); err != nil {
+				return fmt.Errorf("compact resolved revision: %w", err)
+			}
 			continue
 		}
 		if item.NodeID == "" || item.NodeID == s.nodeID {
@@ -242,24 +263,30 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 		}
 	}
 	for key := range done {
-		if !seen[key] {
-			data, err := s.objects.Get(ctx, "pending/"+key)
-			if err != nil {
-				return fmt.Errorf("read pending intent for resolved revision: %w", err)
-			}
-			var item pendingRevision
-			if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
-				return errors.New("invalid durable pending revision")
-			}
-			if _, err := validatePendingRevision(item); err != nil {
-				return err
-			}
-			completion, err := s.objects.Get(ctx, "resolved/"+key)
-			if err != nil || !bytes.Equal(data, completion) {
-				return errors.New("invalid durable resolved revision")
-			}
+		if seen[key] {
+			continue
 		}
+		data, err := s.objects.Get(ctx, "resolved/"+key)
+		if err != nil {
+			return fmt.Errorf("read orphaned resolved revision: %w", err)
+		}
+		var item pendingRevision
+		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+			return errors.New("invalid orphaned resolved revision")
+		}
+		if _, err := validatePendingRevision(item); err != nil {
+			return err
+		}
+		digest, found, err := journalReceipt(ctx, s.index, "pending", key)
+		if err != nil {
+			return err
+		}
+		if !found || digest != revisionHash(data) {
+			return errors.New("resolved revision has no pending intent or matching receipt")
+		}
+		deleteResolvedJournal(ctx, s.objects, "pending", "resolved", key)
 	}
+
 	if len(own) > 1 {
 		return errors.New("multiple unresolved revision mutations for node")
 	}
@@ -485,6 +512,22 @@ func (s *revisionStore) ready(ctx context.Context) error {
 	if s.pending == nil {
 		return fmt.Errorf("%w: pending revision intent unavailable", s.uncertain)
 	}
+	if s.pendingBeforeExecute {
+		data, err := json.Marshal(s.pending)
+		if err != nil {
+			return fmt.Errorf("%w: encode pending revision: %v", s.uncertain, err)
+		}
+		if err := s.objects.PutIfAbsent(ctx, "pending/"+revisionHash([]byte(s.pending.Request.RequestID)), data); err != nil {
+			return fmt.Errorf("%w: confirm durable pending revision: %v", s.uncertain, err)
+		}
+		if err := s.markResolved(ctx, *s.pending); err != nil {
+			return fmt.Errorf("%w: resolve unexecuted revision: %v", s.uncertain, err)
+		}
+		s.uncertain = nil
+		s.pending = nil
+		s.pendingBeforeExecute = false
+		return nil
+	}
 	durable, err := s.objects.Get(ctx, "pending/"+revisionHash([]byte(s.pending.Request.RequestID)))
 	if err != nil {
 		return fmt.Errorf("%w: durable pending revision is missing or mismatched: %v", s.uncertain, err)
@@ -593,15 +636,18 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 		return "", err
 	}
 	s.pending = &pending
+	s.pendingBeforeExecute = true
 	defer func() {
 		if s.uncertain == nil {
 			s.pending = nil
+			s.pendingBeforeExecute = false
 		}
 	}()
 	if err := s.objects.PutIfAbsent(ctx, "pending/"+revisionHash([]byte(request.RequestID)), pendingData); err != nil {
 		s.uncertain = fmt.Errorf("write durable pending revision: %w", err)
 		return "", s.uncertain
 	}
+	s.pendingBeforeExecute = false
 	result, executeErr := s.execute(ctx, request)
 	if executeErr != nil {
 		s.uncertain = fmt.Errorf("revision durability is uncertain: %w", executeErr)
