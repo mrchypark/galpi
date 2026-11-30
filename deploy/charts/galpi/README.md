@@ -22,7 +22,10 @@ artifact service a distinct `artifact.objectPrefix`. For an object-store endpoin
 artifact container uses this trust bundle. The Rhiza directory is an
 `emptyDir`, so object storage must contain all durable Rhiza state.
 
-`ARTIFACT_LISTEN` is `0.0.0.0:<artifact.port>`.
+`ARTIFACT_LISTEN` is `0.0.0.0:<artifact.port>`. The first startup after a
+journal upgrade validates and compacts legacy records. Set
+`startupProbe.failureThreshold` and `startupProbe.periodSeconds` for the
+expected migration time; their defaults allow approximately three minutes.
 
 Example values:
 

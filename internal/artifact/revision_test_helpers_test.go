@@ -29,7 +29,7 @@ func (o *revisionTestObjects) Get(_ context.Context, key string) ([]byte, error)
 	defer o.mu.Unlock()
 	data, ok := o.objects[key]
 	if !ok {
-		return nil, errors.New("missing object")
+		return nil, errRevisionObjectNotFound
 	}
 	return bytes.Clone(data), nil
 }
@@ -45,4 +45,11 @@ func (o *revisionTestObjects) List(_ context.Context, kind string) ([]string, er
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func (o *revisionTestObjects) Delete(_ context.Context, key string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.objects, key)
+	return nil
 }

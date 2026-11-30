@@ -21,6 +21,8 @@ import (
 const revisionObjectLimit = 3 << 20
 const rawObjectLimit = 256 << 20
 
+var errRevisionObjectNotFound = errors.New("revision object not found")
+
 type gcsRevisionObjects struct {
 	client *storage.Client
 	bucket string
@@ -235,6 +237,9 @@ func (s *gcsRevisionObjects) Get(ctx context.Context, key string) ([]byte, error
 		return nil, err
 	}
 	r, err := s.client.Bucket(s.bucket).Object(name).NewReader(ctx)
+	if errors.Is(err, storage.ErrObjectNotExist) {
+		return nil, errRevisionObjectNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +268,11 @@ func (s *s3RevisionObjects) Get(ctx context.Context, key string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	return readRevisionObject(r, s.limit)
+	data, err := readRevisionObject(r, s.limit)
+	if err != nil && minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		return nil, errRevisionObjectNotFound
+	}
+	return data, err
 }
 
 func (s *azureRevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
@@ -285,6 +294,10 @@ func (s *azureRevisionObjects) Get(ctx context.Context, key string) ([]byte, err
 		return nil, err
 	}
 	response, err := s.client.DownloadStream(ctx, s.bucket, name, nil)
+	var responseErr *azcore.ResponseError
+	if errors.As(err, &responseErr) && responseErr.ErrorCode == "BlobNotFound" {
+		return nil, errRevisionObjectNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -292,4 +305,38 @@ func (s *azureRevisionObjects) Get(ctx context.Context, key string) ([]byte, err
 		return nil, fmt.Errorf("revision object response has no body")
 	}
 	return readRevisionObject(response.Body, s.limit)
+}
+
+// Delete removes an object. A missing object is already deleted.
+func (s *gcsRevisionObjects) Delete(ctx context.Context, key string) error {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return err
+	}
+	err = s.client.Bucket(s.bucket).Object(name).Delete(ctx)
+	if errors.Is(err, storage.ErrObjectNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (s *s3RevisionObjects) Delete(ctx context.Context, key string) error {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return err
+	}
+	return s.client.RemoveObject(ctx, s.bucket, name, minio.RemoveObjectOptions{})
+}
+
+func (s *azureRevisionObjects) Delete(ctx context.Context, key string) error {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.DeleteBlob(ctx, s.bucket, name, nil)
+	var responseErr *azcore.ResponseError
+	if errors.As(err, &responseErr) && responseErr.ErrorCode == "BlobNotFound" {
+		return nil
+	}
+	return err
 }

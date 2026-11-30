@@ -31,7 +31,11 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 		return err
 	}
 	view := func(x artifactReleaseManifest) ArtifactReleaseView {
-		return ArtifactReleaseView{ID: x.ID, Workspace: x.Workspace, Collection: x.Collection, References: x.References}
+		refs := x.References
+		if refs == nil {
+			refs = []ArtifactReleaseReference{}
+		}
+		return ArtifactReleaseView{ID: x.ID, Workspace: x.Workspace, Collection: x.Collection, References: refs}
 	}
 	return NewArtifactHTTPHandler(ArtifactHTTPCallbacks{
 		WriteArtifact: func(ctx context.Context, ws, col, name string, in ArtifactWrite) (string, error) {
@@ -102,27 +106,20 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 		},
 		History: func(ctx context.Context, ws, col, cursor string, limit int) (ArtifactReleaseHistoryPage, error) {
 			var after int64
-			var e error
 			if cursor != "" {
-				after, e = strconv.ParseInt(cursor, 10, 64)
-				if e != nil || after < 0 {
-					return ArtifactReleaseHistoryPage{}, errors.New("invalid cursor")
+				var err error
+				after, err = strconv.ParseInt(cursor, 10, 64)
+				if err != nil || after < 0 || strconv.FormatInt(after, 10) != cursor {
+					return ArtifactReleaseHistoryPage{}, ErrArtifactHTTPInvalidCursor
 				}
 			}
-			all, e := releases.ActivationHistory(ctx, ws, col)
-			if e != nil {
-				return ArtifactReleaseHistoryPage{}, translate(e)
+			history, next, err := releases.ActivationHistoryPage(ctx, ws, col, after, limit)
+			if err != nil {
+				return ArtifactReleaseHistoryPage{}, translate(err)
 			}
-			out := ArtifactReleaseHistoryPage{History: []ArtifactReleaseActivation{}}
-			for _, item := range all {
-				if item.Generation <= after {
-					continue
-				}
-				if len(out.History) == limit {
-					out.NextCursor = strconv.FormatInt(out.History[len(out.History)-1].Generation, 10)
-					break
-				}
-				out.History = append(out.History, item)
+			out := ArtifactReleaseHistoryPage{History: history}
+			if next != 0 {
+				out.NextCursor = strconv.FormatInt(next, 10)
 			}
 			return out, nil
 		},

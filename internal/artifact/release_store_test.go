@@ -76,8 +76,12 @@ func TestArtifactReleaseStoreRhizaActivationRetryRollbackAndABA(t *testing.T) {
 	if _, err := store.ActivateRelease(ctx, "w", "pages", "r2", a1.Generation, "stale-after-aba"); !errors.Is(err, errRevisionConflict) {
 		t.Fatalf("ABA activation accepted: %v", err)
 	}
-	if _, err := objects.Get(ctx, artifactReleaseResolvedKind+"/"+revisionHash([]byte(artifactReleaseRequestID("activate", "w", "pages", "stale-after-aba")))); err != nil {
-		t.Fatalf("stale CAS was not marked resolved: %v", err)
+	key := revisionHash([]byte(artifactReleaseRequestID("activate", "w", "pages", "stale-after-aba")))
+	if _, found, err := journalReceipt(ctx, store.index, artifactReleasePendingKind, key); err != nil || !found {
+		t.Fatalf("stale CAS was not durably resolved: found=%v err=%v", found, err)
+	}
+	if _, err := store.ActivateRelease(ctx, "w", "pages", "r2", a1.Generation, "stale-after-aba"); !errors.Is(err, errRevisionConflict) {
+		t.Fatalf("stale CAS retry accepted: %v", err)
 	}
 	active, err := store.ActiveRelease(ctx, "w", "pages")
 	if err != nil || active.ReleaseID != "r1" || active.Generation != 3 {

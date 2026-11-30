@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mrchypark/rhiza"
@@ -39,10 +40,12 @@ const (
 
 // rhizaStore is the artifact store backed by an embedded Rhiza node.
 type rhizaStore struct {
-	db     *rhiza.DB
-	dir    string
-	nodeID string
-	local  bool
+	db                *rhiza.DB
+	dir               string
+	nodeID            string
+	local             bool
+	journalFenceMu    sync.Mutex
+	journalFenceReady bool
 }
 
 func (s *rhizaStore) readConsistency() string {
