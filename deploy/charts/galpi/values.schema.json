@@ -15,11 +15,12 @@
     },
     "artifact": {
       "type": "object",
-      "required": ["port", "rhizaDir", "objectConfigMap", "objectConfigKey", "objectPrefix", "caConfigMap"],
+      "required": ["port", "rhizaDir", "objectConfigMap", "objectSecret", "objectConfigKey", "objectPrefix", "caConfigMap"],
       "properties": {
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "rhizaDir": {"type": "string", "minLength": 1},
         "objectConfigMap": {"type": "string"},
+        "objectSecret": {"type": "string"},
         "objectConfigKey": {"type": "string", "minLength": 1},
         "objectPrefix": {"type": "string"},
         "caConfigMap": {"type": "string"}
@@ -36,9 +37,29 @@
       "properties": {
         "image": {"properties": {"repository": {"minLength": 1}, "tag": {"minLength": 1}}},
         "artifact": {
-          "properties": {
-            "objectConfigMap": {"minLength": 1}, "objectPrefix": {"minLength": 1}
-          }
+          "allOf": [
+            {
+              "properties": {
+                "objectPrefix": {"minLength": 1}
+              }
+            },
+            {
+              "oneOf": [
+                {
+                  "properties": {
+                    "objectConfigMap": {"minLength": 1},
+                    "objectSecret": {"maxLength": 0}
+                  }
+                },
+                {
+                  "properties": {
+                    "objectConfigMap": {"maxLength": 0},
+                    "objectSecret": {"minLength": 1}
+                  }
+                }
+              ]
+            }
+          ]
         }
       }
     }

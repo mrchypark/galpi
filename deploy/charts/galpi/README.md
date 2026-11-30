@@ -13,9 +13,11 @@ uses the following environment variables:
 - `ARTIFACT_RHIZA_OBJECT_CONFIG`
 - `ARTIFACT_OBJECT_PREFIX`
 
-The Rhiza object-store ConfigMap must already exist. Set
-`artifact.objectConfigMap` and `artifact.objectConfigKey`. Give the artifact
-service a distinct `artifact.objectPrefix`. For an object-store endpoint with a private CA, set
+The Rhiza object-store source must already exist. Set exactly one of
+`artifact.objectSecret` or `artifact.objectConfigMap`, plus
+`artifact.objectConfigKey`. Use a Secret for object-store credentials. Use a
+ConfigMap only when the Rhiza object JSON contains no sensitive data. Give the
+artifact service a distinct `artifact.objectPrefix`. For an object-store endpoint with a private CA, set
 `artifact.caConfigMap` to a ConfigMap containing `ca-certificates.crt`. The
 artifact container uses this trust bundle. The Rhiza directory is an
 `emptyDir`, so object storage must contain all durable Rhiza state.
@@ -30,6 +32,6 @@ image:
   repository: example.com/galpi
   tag: "1.0.0"
 artifact:
-  objectConfigMap: artifact-rhiza
+  objectSecret: artifact-rhiza
   objectPrefix: tenant-a-artifact
 ```

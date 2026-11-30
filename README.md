@@ -62,8 +62,9 @@ verifies it.
 
 The Helm chart is in `deploy/charts/galpi`. It is disabled by default and uses
 one replica with a `Recreate` deployment strategy. Set `enabled`, an image
-repository and tag, an object-config ConfigMap, and a non-overlapping object
-prefix before deployment. The chart exposes `/healthz` and `/readyz` probes.
+repository and tag, an object-config Secret, and a non-overlapping object
+prefix before deployment. A ConfigMap can be used when the configuration has
+no credentials. The chart exposes `/healthz` and `/readyz` probes.
 
 ## Build and test
 
