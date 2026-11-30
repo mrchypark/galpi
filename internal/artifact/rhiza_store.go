@@ -1,0 +1,499 @@
+package artifact
+
+// Rhiza is the embedded standalone artifact store. This file opens one local
+// Rhiza node, applies only the artifact runtime schema, and exposes the small
+// key/value surface the runtime needs.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/mrchypark/rhiza"
+)
+
+const (
+	rhizaBackupDirEnv    = "ARTIFACT_RHIZA_BACKUP_DIR"
+	rhizaObjectConfigEnv = "ARTIFACT_RHIZA_OBJECT_CONFIG"
+	rhizaModeEnv         = "ARTIFACT_RHIZA_MODE"
+
+	// rhizaDefaultDir is the default durable location when ARTIFACT_RHIZA_DIR
+	// is not set.
+	rhizaDefaultDir = ".galpi/rhiza"
+
+	// rhizaNodeID stays stable so existing local archives can reopen. Changing
+	// it would change the identity stored with those archives.
+	rhizaNodeID = "galpi-1"
+
+	// rhizaReadyTimeout bounds how long startup waits for the local engine to
+	// report readiness.
+	rhizaReadyTimeout = 30 * time.Second
+)
+
+// rhizaStore is the artifact store backed by an embedded Rhiza node.
+type rhizaStore struct {
+	db     *rhiza.DB
+	dir    string
+	nodeID string
+	local  bool
+}
+
+func (s *rhizaStore) readConsistency() string {
+	return rhiza.ConsistencyLocal
+}
+
+// CheckQuorum verifies the local node is ready. The standalone runtime has no
+// cluster quorum.
+func (s *rhizaStore) CheckQuorum(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return errors.New("rhiza store is not open")
+	}
+	if !s.db.Ready() {
+		return rhiza.ErrNotReady
+	}
+	_, err := s.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         "SELECT 1",
+		Consistency: rhiza.ConsistencyLocal,
+	})
+	return err
+}
+
+// openRhizaStore opens the local Rhiza engine in the given directory and
+// applies the artifact schema. The engine runs in local mode: it
+// needs no peer address and owns its own durable files.
+func openRhizaStore(ctx context.Context, dir string) (*rhizaStore, error) {
+	return openRhizaStoreWithBackup(ctx, dir, "")
+}
+
+func rhizaBackupDirFromEnv() (string, error) {
+	rawBackupDir, configured := os.LookupEnv(rhizaBackupDirEnv)
+	if !configured || rawBackupDir == "" {
+		return "", nil
+	}
+	backupDir := strings.TrimSpace(rawBackupDir)
+	if backupDir == "" {
+		return "", fmt.Errorf("%s must name a directory when set", rhizaBackupDirEnv)
+	}
+	return backupDir, nil
+}
+
+// openRhizaStoreWithBackup opens the local store and optionally configures a
+// filesystem archive. A separate archive is required to recover after losing
+// the complete local data directory.
+func openRhizaStoreWithBackup(ctx context.Context, dir, backupDir string) (*rhizaStore, error) {
+	config, err := rhizaConfigForPaths(dir, backupDir)
+	if err != nil {
+		return nil, err
+	}
+	return openRhizaConfigured(ctx, config)
+}
+
+func openRhizaConfigured(ctx context.Context, config rhiza.Config) (*rhizaStore, error) {
+	db, err := rhiza.Open(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("open rhiza: %w", err)
+	}
+	nodeID := strings.TrimSpace(config.NodeID)
+	if nodeID == "" && config.Local {
+		nodeID = rhizaNodeID
+	}
+	store := &rhizaStore{
+		db:     db,
+		dir:    config.DataDir,
+		nodeID: nodeID,
+		local:  config.Local,
+	}
+	if err := store.waitReady(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	if err := store.migrate(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func applyRhizaObjectConfigFile(config *rhiza.Config, path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", rhizaObjectConfigEnv, err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+		return fmt.Errorf("%s must contain a JSON object", rhizaObjectConfigEnv)
+	}
+	allowed := map[string]bool{
+		"ObjStoreProvider": true, "ObjStoreEndpoint": true, "ObjStoreBucket": true,
+		"ObjStorePrefix": true, "ObjStoreRegion": true, "ObjStoreInsecure": true,
+		"ObjStoreRetries": true, "ObjStoreAccessKey": true, "ObjStoreSecretKey": true,
+		"ObjStoreSessionToken": true, "ObjStoreServiceAccount": true,
+		"ObjStoreAzureTenantID": true, "ObjStoreAzureClientID": true,
+		"ObjStoreAzureClientSecret": true, "ObjStoreAzureStorageAccount": true,
+		"ObjStoreAzureStorageAccountKey": true, "ObjStoreAzureConnectionString": true,
+		"ObjStoreAzureUserAssignedID": true,
+	}
+	for key := range fields {
+		if !allowed[key] {
+			return fmt.Errorf("%s contains unsupported field %q", rhizaObjectConfigEnv, key)
+		}
+	}
+	if err := json.Unmarshal(data, config); err != nil {
+		return fmt.Errorf("%s contains an invalid field type", rhizaObjectConfigEnv)
+	}
+	if config.ObjStoreProvider != "s3" && config.ObjStoreProvider != "gcs" && config.ObjStoreProvider != "azure" {
+		return fmt.Errorf("%s requires an s3, gcs, or azure provider", rhizaObjectConfigEnv)
+	}
+	if strings.TrimSpace(config.ObjStoreBucket) == "" {
+		return fmt.Errorf("%s requires ObjStoreBucket", rhizaObjectConfigEnv)
+	}
+	return nil
+}
+
+// rhizaConfigFromEnv resolves the standalone service's single-node Rhiza configuration.
+func rhizaConfigFromEnv() (rhiza.Config, error) {
+	mode := strings.TrimSpace(os.Getenv(rhizaModeEnv))
+	if mode != "" && mode != "local" {
+		return rhiza.Config{}, fmt.Errorf("%s must be \"local\" for the standalone artifact service", rhizaModeEnv)
+	}
+	for _, key := range []string{"RHIZA_CLUSTER_MEMBERS", "RHIZA_LEARNER", "RHIZA_PEER_TOKEN", "RHIZA_PEER_TOKENS"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return rhiza.Config{}, fmt.Errorf("standalone artifact service does not support %s", key)
+		}
+	}
+	backupDir, err := rhizaBackupDirFromEnv()
+	if err != nil {
+		return rhiza.Config{}, err
+	}
+	rawPath, pathSet := os.LookupEnv(rhizaObjectConfigEnv)
+	if pathSet && rawPath != "" && strings.TrimSpace(rawPath) == "" {
+		return rhiza.Config{}, fmt.Errorf("%s must name a file when set", rhizaObjectConfigEnv)
+	}
+	path := strings.TrimSpace(rawPath)
+	configured := path != ""
+	if configured && backupDir != "" {
+		return rhiza.Config{}, errors.New("Rhiza filesystem and cloud backup configuration conflict")
+	}
+	config, err := rhizaConfigForPaths(rhizaDataDir(), backupDir)
+	if err != nil || !configured {
+		return config, err
+	}
+	if err := applyRhizaObjectConfigFile(&config, path); err != nil {
+		return rhiza.Config{}, err
+	}
+	if strings.Trim(config.ObjStorePrefix, "/") == "" {
+		return rhiza.Config{}, errors.New("Rhiza archive requires a dedicated object prefix")
+	}
+	config.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+	return config, nil
+}
+
+// rhizaConfigForPaths builds the shared Local configuration used by the app
+// and its optional init command.
+func rhizaConfigForPaths(dir, backupDir string) (rhiza.Config, error) {
+	if strings.TrimSpace(dir) == "" {
+		return rhiza.Config{}, errors.New("rhiza data directory is required")
+	}
+	var dataPath string
+	if backupDir == "" {
+		absolute, err := filepath.Abs(dir)
+		if err != nil {
+			return rhiza.Config{}, fmt.Errorf("rhiza data directory: %w", err)
+		}
+		if err := os.MkdirAll(absolute, 0o700); err != nil {
+			return rhiza.Config{}, fmt.Errorf("rhiza data directory: %w", err)
+		}
+		dataPath = absolute
+	} else {
+		var err error
+		dataPath, err = canonicalDirectoryPath(dir)
+		if err != nil {
+			return rhiza.Config{}, fmt.Errorf("rhiza data directory: %w", err)
+		}
+		backupPath, err := canonicalDirectoryPath(backupDir)
+		if err != nil {
+			return rhiza.Config{}, fmt.Errorf("%s: %w", rhizaBackupDirEnv, err)
+		}
+		if rhizaPathsOverlap(dataPath, backupPath) {
+			return rhiza.Config{}, fmt.Errorf("%s must be outside the Rhiza data directory", rhizaBackupDirEnv)
+		}
+		if err := os.MkdirAll(dataPath, 0o700); err != nil {
+			return rhiza.Config{}, fmt.Errorf("rhiza data directory: %w", err)
+		}
+		if err := os.MkdirAll(backupPath, 0o700); err != nil {
+			return rhiza.Config{}, fmt.Errorf("%s: %w", rhizaBackupDirEnv, err)
+		}
+		dataPath, err = canonicalDirectoryPath(dataPath)
+		if err != nil {
+			return rhiza.Config{}, fmt.Errorf("rhiza data directory: %w", err)
+		}
+		backupPath, err = canonicalDirectoryPath(backupPath)
+		if err != nil {
+			return rhiza.Config{}, fmt.Errorf("%s: %w", rhizaBackupDirEnv, err)
+		}
+		if rhizaPathsOverlap(dataPath, backupPath) {
+			return rhiza.Config{}, fmt.Errorf("%s must be outside the Rhiza data directory", rhizaBackupDirEnv)
+		}
+	}
+	config := rhiza.Config{
+		Local:   true,
+		NodeID:  rhizaNodeID,
+		DataDir: dataPath,
+	}
+	if backupDir != "" {
+		backupPath, err := canonicalDirectoryPath(backupDir)
+		if err != nil {
+			return rhiza.Config{}, fmt.Errorf("%s: %w", rhizaBackupDirEnv, err)
+		}
+		config.ObjStoreProvider = rhiza.ObjectStoreProviderFilesystem
+		config.ObjStoreDir = backupPath
+		config.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+	}
+	return config, nil
+}
+
+// initializeRhizaForHandoff opens and closes the configured database without
+// running application migrations or serving requests.
+func initializeRhizaForHandoff(ctx context.Context) error {
+	if !rhizaBackupConfigured() {
+		return fmt.Errorf("%s or %s is required for -rhiza-init", rhizaBackupDirEnv, rhizaObjectConfigEnv)
+	}
+	config, err := rhizaConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	db, err := rhiza.Open(ctx, config)
+	if err != nil {
+		return fmt.Errorf("open rhiza for init handoff: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("close rhiza after init handoff: %w", err)
+	}
+	return nil
+}
+
+// openRhizaStoreFromEnv opens the store at ARTIFACT_RHIZA_DIR, or at the
+// default directory when unset, and enables the configured backup.
+func openRhizaStoreFromEnv(ctx context.Context) (*rhizaStore, error) {
+	config, err := rhizaConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return openRhizaConfigured(ctx, config)
+}
+
+func rhizaBackupConfigured() bool {
+	return strings.TrimSpace(os.Getenv(rhizaBackupDirEnv)) != "" || strings.TrimSpace(os.Getenv(rhizaObjectConfigEnv)) != ""
+}
+
+func canonicalDirectoryPath(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("directory is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	current := abs
+	var suffix []string
+	for {
+		resolved, resolveErr := filepath.EvalSymlinks(current)
+		if resolveErr == nil {
+			info, statErr := os.Stat(resolved)
+			if statErr != nil {
+				return "", statErr
+			}
+			if !info.IsDir() {
+				return "", fmt.Errorf("%q is not a directory", current)
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if _, lstatErr := os.Lstat(current); lstatErr == nil {
+			return "", fmt.Errorf("resolve %q: %w", current, resolveErr)
+		}
+		if !errors.Is(resolveErr, os.ErrNotExist) {
+			return "", resolveErr
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", resolveErr
+		}
+		suffix = append(suffix, filepath.Base(current))
+		current = parent
+	}
+}
+
+func rhizaPathsOverlap(left, right string) bool {
+	return rhizaPathContains(left, right) || rhizaPathContains(right, left)
+}
+
+func rhizaObjectPrefixesOverlap(left, right string) bool {
+	left = strings.Trim(left, "/")
+	right = strings.Trim(right, "/")
+	if left == "" || right == "" {
+		return true
+	}
+	return left == right || strings.HasPrefix(left, right+"/") || strings.HasPrefix(right, left+"/")
+}
+
+func rhizaPathContains(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	return err == nil && (relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))))
+}
+
+// rhizaDataDir returns the configured data directory.
+func rhizaDataDir() string {
+	if dir := strings.TrimSpace(os.Getenv("ARTIFACT_RHIZA_DIR")); dir != "" {
+		return dir
+	}
+	return rhizaDefaultDir
+}
+
+// waitReady waits until the local engine reports readiness.
+func (s *rhizaStore) waitReady(ctx context.Context) error {
+	deadline := time.Now().Add(rhizaReadyTimeout)
+	for {
+		if s.db.Ready() {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("rhiza did not become ready in time")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// migrate applies the stable artifact metadata migrations. Version 1 and 2
+// match existing archives exactly. Later legacy migration versions may remain
+// in an archive ledger and Rhiza accepts this prefix of the migration history.
+func (s *rhizaStore) migrate(ctx context.Context) error {
+	err := s.db.Migrate(ctx, artifactMigrations())
+	if err != nil {
+		return fmt.Errorf("rhiza migration: %w", err)
+	}
+	return nil
+}
+
+func artifactMigrations() []rhiza.Migration {
+	return []rhiza.Migration{
+		{
+			Version: 1,
+			Name:    "galpi_core",
+			Statements: []rhiza.SQLStatement{
+				{SQL: "CREATE TABLE IF NOT EXISTS galpi_core (id TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"},
+			},
+		},
+		{
+			Version: 2,
+			Name:    "galpi_outbox",
+			Statements: []rhiza.SQLStatement{
+				{SQL: `CREATE TABLE IF NOT EXISTS galpi_outbox (
+    event_id      TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL,
+    event_type    TEXT NOT NULL,
+    workspace_id  TEXT NOT NULL,
+    resource_id   TEXT NOT NULL DEFAULT '',
+    operation_id  TEXT NOT NULL,
+    digest        TEXT NOT NULL,
+    payload       TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    locked_by     TEXT NOT NULL DEFAULT '',
+    lease_until   TEXT NOT NULL DEFAULT '',
+    next_retry_at TEXT NOT NULL,
+    last_error    TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    published_at  TEXT NOT NULL DEFAULT ''
+)`},
+				{SQL: `CREATE INDEX IF NOT EXISTS galpi_outbox_pending_idx ON galpi_outbox(status, next_retry_at, lease_until, created_at, event_id)`},
+				{SQL: `CREATE INDEX IF NOT EXISTS galpi_outbox_resource_idx ON galpi_outbox(workspace_id, resource_id, status, created_at, event_id)`},
+				{SQL: `CREATE INDEX IF NOT EXISTS galpi_outbox_published_idx ON galpi_outbox(published_at) WHERE status = 'published'`},
+			},
+		},
+	}
+}
+
+// Get returns the value stored under id. A missing id is reported as an error
+// so that callers cannot mistake an absent record for an empty value.
+func (s *rhizaStore) Get(ctx context.Context, id string) (string, error) {
+	if s == nil || s.db == nil {
+		return "", errors.New("rhiza store is not open")
+	}
+	if id == "" {
+		return "", errors.New("rhiza record id is required")
+	}
+	response, err := s.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         "SELECT value FROM galpi_core WHERE id = ?",
+		Args:        []any{id},
+		Consistency: s.readConsistency(),
+	})
+	if err != nil {
+		return "", fmt.Errorf("rhiza get %q: %w", id, err)
+	}
+	if len(response.Rows) == 0 {
+		return "", fmt.Errorf("rhiza record %q not found", id)
+	}
+	if len(response.Rows[0]) == 0 {
+		return "", fmt.Errorf("rhiza record %q has no value", id)
+	}
+	value, ok := response.Rows[0][0].(string)
+	if !ok {
+		return "", fmt.Errorf("rhiza record %q has an unexpected value type", id)
+	}
+	return value, nil
+}
+
+// Put writes the value under id, replacing any previous value.
+func (s *rhizaStore) Put(ctx context.Context, id, value string) error {
+	if s == nil || s.db == nil {
+		return errors.New("rhiza store is not open")
+	}
+	if id == "" {
+		return errors.New("rhiza record id is required")
+	}
+	response, err := s.db.Execute(ctx, rhiza.ExecuteRequest{
+		RequestID: rhizaRequestID("put", id),
+		SQL:       "INSERT INTO galpi_core (id, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+		Args:      []any{id, value, time.Now().UTC().Format(time.RFC3339Nano)},
+	})
+	if err != nil {
+		return fmt.Errorf("rhiza put %q: %w", id, err)
+	}
+	if response.Status != rhiza.MutationCommitted {
+		return fmt.Errorf("rhiza put %q: mutation status %q is not committed", id, response.Status)
+	}
+	return nil
+}
+
+// Close releases the engine resources.
+func (s *rhizaStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// rhizaRequestID builds a unique request id for a mutation. The engine
+// deduplicates retries by request id, so every call gets a fresh one.
+func rhizaRequestID(kind, id string) string {
+	buffer := make([]byte, 8)
+	if _, err := rand.Read(buffer); err != nil {
+		return fmt.Sprintf("%s-%s-%d", kind, id, time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%s-%s-%s", kind, id, hex.EncodeToString(buffer))
+}

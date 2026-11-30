@@ -1,0 +1,19 @@
+enabled: false
+
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+artifact:
+  port: 8101
+  rhizaDir: /data/rhiza
+  objectConfigMap: ""
+  objectConfigKey: object-store.json
+  objectPrefix: ""
+  caConfigMap: ""
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

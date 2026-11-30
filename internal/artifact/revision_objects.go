@@ -1,0 +1,295 @@
+package artifact
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"cloud.google.com/go/storage"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/minio/minio-go/v7"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iterator"
+)
+
+const revisionObjectLimit = 3 << 20
+const rawObjectLimit = 256 << 20
+
+type gcsRevisionObjects struct {
+	client *storage.Client
+	bucket string
+	prefix string
+	limit  int64
+}
+type s3RevisionObjects struct {
+	client *minio.Client
+	bucket string
+	prefix string
+	limit  int64
+}
+type azureRevisionObjects struct {
+	client *azblob.Client
+	bucket string
+	prefix string
+	limit  int64
+}
+
+func revisionObjectKey(prefix, key string) (string, error) {
+	kind := "revisions"
+	if name, rest, ok := strings.Cut(key, "/"); ok && validRevisionJournalKind(name) {
+		kind, key = name, rest
+	}
+	if len(key) != 64 {
+		return "", errors.New("invalid object key")
+	}
+	for _, c := range key {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return "", errors.New("invalid object key")
+		}
+	}
+	if prefix != "" {
+		for _, segment := range strings.Split(prefix, "/") {
+			if segment == "" || segment == "." || segment == ".." {
+				return "", errors.New("invalid object prefix")
+			}
+		}
+		prefix += "/"
+	}
+	return prefix + kind + "/" + key, nil
+}
+
+func validRevisionJournalKind(kind string) bool {
+	switch kind {
+	case "pending", "resolved", "artifact-release-pending", "artifact-release-resolved":
+		return true
+	default:
+		return false
+	}
+}
+
+func revisionListPrefix(prefix, kind string) (string, error) {
+	if !validRevisionJournalKind(kind) {
+		return "", errors.New("invalid revision journal namespace")
+	}
+	name, err := revisionObjectKey(prefix, kind+"/"+strings.Repeat("0", 64))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(name, strings.Repeat("0", 64)), nil
+}
+
+func revisionListedKey(prefix, name string) (string, error) {
+	key, ok := strings.CutPrefix(name, prefix)
+	if !ok || len(key) != 64 {
+		return "", errors.New("invalid revision journal object")
+	}
+	for _, c := range key {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return "", errors.New("invalid revision journal object")
+		}
+	}
+	return key, nil
+}
+
+func (s *gcsRevisionObjects) List(ctx context.Context, kind string) ([]string, error) {
+	prefix, err := revisionListPrefix(s.prefix, kind)
+	if err != nil {
+		return nil, err
+	}
+	it := s.client.Bucket(s.bucket).Objects(ctx, &storage.Query{Prefix: prefix})
+	var keys []string
+	for {
+		obj, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		key, err := revisionListedKey(prefix, obj.Name)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func (s *s3RevisionObjects) List(ctx context.Context, kind string) ([]string, error) {
+	prefix, err := revisionListPrefix(s.prefix, kind)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var listErr error
+	for obj := range s.client.ListObjects(listCtx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if obj.Err != nil {
+			if listErr == nil {
+				listErr = obj.Err
+			}
+			cancel()
+			continue
+		}
+		key, err := revisionListedKey(prefix, obj.Key)
+		if err != nil {
+			if listErr == nil {
+				listErr = err
+			}
+			cancel()
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if listErr != nil {
+		return nil, listErr
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func (s *azureRevisionObjects) List(ctx context.Context, kind string) ([]string, error) {
+	prefix, err := revisionListPrefix(s.prefix, kind)
+	if err != nil {
+		return nil, err
+	}
+	pager := s.client.NewListBlobsFlatPager(s.bucket, &azblob.ListBlobsFlatOptions{Prefix: &prefix})
+	var keys []string
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if page.Segment == nil {
+			return nil, errors.New("invalid Azure list response")
+		}
+		for _, obj := range page.Segment.BlobItems {
+			if obj == nil || obj.Name == nil {
+				return nil, errors.New("invalid Azure list item")
+			}
+			key, err := revisionListedKey(prefix, *obj.Name)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func readRevisionObject(r io.ReadCloser, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		limit = revisionObjectLimit
+	}
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("revision object exceeds limit")
+	}
+	return data, nil
+}
+
+func verifyExistingRevision(ctx context.Context, store revisionObjects, key string, body []byte) error {
+	existing, err := store.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(existing, body) {
+		return errors.New("immutable revision object collision")
+	}
+	return nil
+}
+
+func (s *gcsRevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return err
+	}
+	writer := s.client.Bucket(s.bucket).Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
+	if _, err = writer.Write(body); err != nil {
+		_ = writer.CloseWithError(err)
+		return err
+	}
+	err = writer.Close()
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) && apiErr.Code == 412 {
+		return verifyExistingRevision(ctx, s, key, body)
+	}
+	return err
+}
+func (s *gcsRevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.client.Bucket(s.bucket).Object(name).NewReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return readRevisionObject(r, s.limit)
+}
+
+func (s *s3RevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return err
+	}
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream"}
+	opts.SetMatchETagExcept("*")
+	_, err = s.client.PutObject(ctx, s.bucket, name, bytes.NewReader(body), int64(len(body)), opts)
+	if err != nil && minio.ToErrorResponse(err).StatusCode == 412 {
+		return verifyExistingRevision(ctx, s, key, body)
+	}
+	return err
+}
+func (s *s3RevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return nil, err
+	}
+	r, err := s.client.GetObject(ctx, s.bucket, name, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return readRevisionObject(r, s.limit)
+}
+
+func (s *azureRevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return err
+	}
+	any := azcore.ETagAny
+	_, err = s.client.UploadBuffer(ctx, s.bucket, name, body, &azblob.UploadBufferOptions{AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &any}}})
+	var responseErr *azcore.ResponseError
+	if errors.As(err, &responseErr) && (responseErr.StatusCode == 412 || (responseErr.StatusCode == 409 && responseErr.ErrorCode == "BlobAlreadyExists")) {
+		return verifyExistingRevision(ctx, s, key, body)
+	}
+	return err
+}
+func (s *azureRevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {
+	name, err := revisionObjectKey(s.prefix, key)
+	if err != nil {
+		return nil, err
+	}
+	response, err := s.client.DownloadStream(ctx, s.bucket, name, nil)
+	if err != nil {
+		return nil, err
+	}
+	if response.Body == nil {
+		return nil, fmt.Errorf("revision object response has no body")
+	}
+	return readRevisionObject(response.Body, s.limit)
+}

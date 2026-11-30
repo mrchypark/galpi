@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": {"type": "boolean"},
+    "image": {
+      "type": "object",
+      "required": ["repository", "tag", "pullPolicy"],
+      "properties": {
+        "repository": {"type": "string"},
+        "tag": {"type": "string"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["port", "rhizaDir", "objectConfigMap", "objectConfigKey", "objectPrefix", "caConfigMap"],
+      "properties": {
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "rhizaDir": {"type": "string", "minLength": 1},
+        "objectConfigMap": {"type": "string"},
+        "objectConfigKey": {"type": "string", "minLength": 1},
+        "objectPrefix": {"type": "string"},
+        "caConfigMap": {"type": "string"}
+      }
+    },
+    "resources": {"type": "object"},
+    "nodeSelector": {"type": "object"},
+    "tolerations": {"type": "array"},
+    "affinity": {"type": "object"}
+  },
+  "allOf": [{
+    "if": {"properties": {"enabled": {"const": true}}, "required": ["enabled"]},
+    "then": {
+      "properties": {
+        "image": {"properties": {"repository": {"minLength": 1}, "tag": {"minLength": 1}}},
+        "artifact": {
+          "properties": {
+            "objectConfigMap": {"minLength": 1}, "objectPrefix": {"minLength": 1}
+          }
+        }
+      }
+    }
+  }]
+}
