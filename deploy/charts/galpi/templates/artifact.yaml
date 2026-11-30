@@ -1,0 +1,134 @@
+{{- if .Values.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "artifact.fullname" . }}
+  labels:
+    {{- include "artifact.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ include "artifact.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: http
+      port: {{ .Values.artifact.port }}
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "artifact.fullname" . }}
+  labels:
+    {{- include "artifact.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "artifact.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "artifact.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: artifact
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: ARTIFACT_LISTEN
+              value: {{ printf "0.0.0.0:%d" (int .Values.artifact.port) | quote }}
+            - name: ARTIFACT_RHIZA_DIR
+              value: {{ .Values.artifact.rhizaDir | quote }}
+            - name: ARTIFACT_RHIZA_OBJECT_CONFIG
+              value: /etc/artifact/rhiza/object-store.json
+            - name: ARTIFACT_OBJECT_PREFIX
+              value: {{ .Values.artifact.objectPrefix | quote }}
+            {{- if .Values.artifact.caConfigMap }}
+            - name: SSL_CERT_FILE
+              value: /etc/artifact/ca/ca-certificates.crt
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.artifact.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+            failureThreshold: 60
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.artifact.rhizaDir }}
+            - name: rhiza-object-config
+              mountPath: /etc/artifact/rhiza
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.artifact.caConfigMap }}
+            - name: local-ca
+              mountPath: /etc/artifact/ca
+              readOnly: true
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: rhiza-object-config
+          configMap:
+            name: {{ .Values.artifact.objectConfigMap }}
+            items:
+              - key: {{ .Values.artifact.objectConfigKey }}
+                path: object-store.json
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if .Values.artifact.caConfigMap }}
+        - name: local-ca
+          configMap:
+            name: {{ .Values.artifact.caConfigMap }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

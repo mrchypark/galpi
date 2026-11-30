@@ -1,0 +1,183 @@
+package artifact
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+)
+
+func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhizaStore) (http.Handler, *artifactReleaseStore, error) {
+	artifacts := artifactStore{index: idx}
+	releases, err := newArtifactReleaseStore(ctx, artifacts, rhiza)
+	if err != nil {
+		return nil, nil, err
+	}
+	translate := func(err error) error {
+		if errors.Is(err, errArtifactListCursor) {
+			return ErrArtifactHTTPInvalidCursor
+		}
+		if errors.Is(err, errRevisionNotFound) {
+			return ErrArtifactHTTPNotFound
+		}
+		if errors.Is(err, errRevisionConflict) {
+			return ErrArtifactHTTPConflict
+		}
+		return err
+	}
+	view := func(x artifactReleaseManifest) ArtifactReleaseView {
+		return ArtifactReleaseView{ID: x.ID, Workspace: x.Workspace, Collection: x.Collection, References: x.References}
+	}
+	return NewArtifactHTTPHandler(ArtifactHTTPCallbacks{
+		WriteArtifact: func(ctx context.Context, ws, col, name string, in ArtifactWrite) (string, error) {
+			id, e := artifacts.append(ctx, ws, col, name, in.Parent, in.Operation, "anonymous", in.Body)
+			return id, translate(e)
+		},
+		ReadArtifact: func(ctx context.Context, ws, col, name, id string) (ArtifactBody, error) {
+			_, body, e := artifacts.read(ctx, ws, col, name, id)
+			return ArtifactBody{Revision: id, Body: body}, translate(e)
+		},
+		ArtifactHead: func(ctx context.Context, ws, col, name string) (string, error) {
+			id, e := artifacts.head(ctx, ws, col, name)
+			return id, translate(e)
+		},
+		ArtifactVersions: func(ctx context.Context, ws, col, name, cursor string, limit int) ([]artifactVersion, string, error) {
+			v, n, e := artifacts.versions(ctx, ws, col, name, cursor, limit)
+			return v, n, translate(e)
+		},
+		ListArtifacts: func(ctx context.Context, ws, col, cursor string, limit int) (ArtifactListPage, error) {
+			after, e := openArtifactListCursor(ctx, idx, "artifacts", ws, col, cursor)
+			if e != nil {
+				return ArtifactListPage{}, translate(e)
+			}
+			ids, next, e := artifactDocuments(ctx, idx, ws, col, after, limit)
+			if e != nil {
+				return ArtifactListPage{}, translate(e)
+			}
+			if next != "" {
+				next, e = sealArtifactListCursor(ctx, idx, "artifacts", ws, col, next)
+				if e != nil {
+					return ArtifactListPage{}, translate(e)
+				}
+			}
+			return ArtifactListPage{Artifacts: ids, NextCursor: next}, nil
+		},
+		ListReleases: func(ctx context.Context, ws, col, cursor string, limit int) (ArtifactReleaseListPage, error) {
+			after, e := openArtifactListCursor(ctx, idx, "releases", ws, col, cursor)
+			if e != nil {
+				return ArtifactReleaseListPage{}, translate(e)
+			}
+			ids, next, e := releases.ListReleaseIDs(ctx, ws, col, after, limit)
+			if e != nil {
+				return ArtifactReleaseListPage{}, translate(e)
+			}
+			if next != "" {
+				next, e = sealArtifactListCursor(ctx, idx, "releases", ws, col, next)
+				if e != nil {
+					return ArtifactReleaseListPage{}, translate(e)
+				}
+			}
+			return ArtifactReleaseListPage{Releases: ids, NextCursor: next}, nil
+		},
+		CreateRelease: func(ctx context.Context, ws, col string, in ArtifactReleaseView) (ArtifactReleaseView, error) {
+			v, e := releases.CreateRelease(ctx, ws, col, artifactReleaseManifest{ID: in.ID, References: in.References})
+			return view(v), translate(e)
+		},
+		ReadRelease: func(ctx context.Context, ws, col, id string) (ArtifactReleaseView, error) {
+			v, e := releases.ReadRelease(ctx, ws, col, id)
+			return view(v), translate(e)
+		},
+		ReadActive: func(ctx context.Context, ws, col string) (ArtifactReleaseActivation, error) {
+			v, e := releases.ActiveRelease(ctx, ws, col)
+			return v, translate(e)
+		},
+		Activate: func(ctx context.Context, ws, col, id string, generation int64, operation string) (ArtifactReleaseActivation, error) {
+			v, e := releases.ActivateRelease(ctx, ws, col, id, generation, operation)
+			return v, translate(e)
+		},
+		History: func(ctx context.Context, ws, col, cursor string, limit int) (ArtifactReleaseHistoryPage, error) {
+			var after int64
+			var e error
+			if cursor != "" {
+				after, e = strconv.ParseInt(cursor, 10, 64)
+				if e != nil || after < 0 {
+					return ArtifactReleaseHistoryPage{}, errors.New("invalid cursor")
+				}
+			}
+			all, e := releases.ActivationHistory(ctx, ws, col)
+			if e != nil {
+				return ArtifactReleaseHistoryPage{}, translate(e)
+			}
+			out := ArtifactReleaseHistoryPage{History: []ArtifactReleaseActivation{}}
+			for _, item := range all {
+				if item.Generation <= after {
+					continue
+				}
+				if len(out.History) == limit {
+					out.NextCursor = strconv.FormatInt(out.History[len(out.History)-1].Generation, 10)
+					break
+				}
+				out.History = append(out.History, item)
+			}
+			return out, nil
+		},
+	}), releases, nil
+}
+
+var errArtifactListCursor = errors.New("invalid artifact list cursor")
+
+func artifactListCursorAAD(kind, workspace, collection string) []byte {
+	return []byte("operable.artifact.list\x00" + kind + "\x00" + workspace + "\x00" + collection)
+}
+
+func sealArtifactListCursor(ctx context.Context, idx *revisionStore, kind, workspace, collection, value string) (string, error) {
+	key, err := idx.CursorKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(aead.Seal(nonce, nonce, []byte(value), artifactListCursorAAD(kind, workspace, collection))), nil
+}
+
+func openArtifactListCursor(ctx context.Context, idx *revisionStore, kind, workspace, collection, cursor string) (string, error) {
+	if cursor == "" {
+		return "", nil
+	}
+	key, err := idx.CursorKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil || len(sealed) < aead.NonceSize() {
+		return "", errArtifactListCursor
+	}
+	plain, err := aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], artifactListCursorAAD(kind, workspace, collection))
+	if err != nil || !artifactIdentifier.MatchString(string(plain)) {
+		return "", errArtifactListCursor
+	}
+	return string(plain), nil
+}

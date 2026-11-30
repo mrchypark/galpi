@@ -1,0 +1,139 @@
+package artifact
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"regexp"
+
+	"github.com/mrchypark/rhiza"
+
+	revisioncontract "github.com/mrchypark/galpi/internal/revision"
+)
+
+var artifactIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// artifactStore uses the revision index for immutable bodies and head CAS.
+type artifactStore struct {
+	index revisioncontract.RevisionIndex
+}
+
+func artifactProduct(collection string) string { return "artifact:" + collection }
+
+func validArtifactScope(workspace, collection, name string) bool {
+	return artifactIdentifier.MatchString(workspace) && artifactIdentifier.MatchString(collection) && artifactIdentifier.MatchString(name)
+}
+
+func (s artifactStore) append(ctx context.Context, workspace, collection, name, parent, operation, actor string, body []byte) (string, error) {
+	if s.index == nil || !validArtifactScope(workspace, collection, name) || !artifactIdentifier.MatchString(operation) || actor == "" {
+		return "", errors.New("invalid artifact input")
+	}
+	product := artifactProduct(collection)
+	record := revisioncontract.RevisionRecord{Workspace: workspace, Product: product, Document: name, Parent: parent, Operation: operation, Action: "artifact.write", Actor: actor}
+	check := func() (string, error) {
+		id, previous, previousBody, err := s.index.Operation(ctx, workspace, product, name, operation)
+		if err != nil {
+			return "", err
+		}
+		if previous.Parent != parent || previous.Actor != actor || previous.Action != record.Action || !bytes.Equal(previousBody, body) {
+			return "", errRevisionConflict
+		}
+		return id, nil
+	}
+	if id, err := check(); err == nil {
+		return id, nil
+	} else if !errors.Is(err, errRevisionNotFound) {
+		return "", err
+	}
+	id, err := s.index.Append(ctx, record, body)
+	if errors.Is(err, errRevisionConflict) {
+		if prior, lookupErr := check(); lookupErr == nil {
+			return prior, nil
+		} else if !errors.Is(lookupErr, errRevisionNotFound) {
+			return "", lookupErr
+		}
+	}
+	return id, err
+}
+
+func (s artifactStore) read(ctx context.Context, workspace, collection, name, revision string) (revisioncontract.RevisionRecord, []byte, error) {
+	if s.index == nil || !validArtifactScope(workspace, collection, name) || len(revision) != 64 {
+		return revisioncontract.RevisionRecord{}, nil, errors.New("invalid artifact input")
+	}
+	return s.index.Read(ctx, workspace, artifactProduct(collection), name, revision)
+}
+
+func (s artifactStore) head(ctx context.Context, workspace, collection, name string) (string, error) {
+	if s.index == nil || !validArtifactScope(workspace, collection, name) {
+		return "", errors.New("invalid artifact input")
+	}
+	return s.index.Head(ctx, workspace, artifactProduct(collection), name)
+}
+
+// versions walks the immutable parent chain from start (or the current head).
+// The returned cursor is the next revision to read.
+func (s artifactStore) versions(ctx context.Context, workspace, collection, name, start string, limit int) ([]artifactVersion, string, error) {
+	if s.index == nil || !validArtifactScope(workspace, collection, name) || limit < 1 || limit > 100 {
+		return nil, "", errors.New("invalid artifact versions input")
+	}
+	if start == "" {
+		var err error
+		start, err = s.head(ctx, workspace, collection, name)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	versions := make([]artifactVersion, 0, limit)
+	seen := make(map[string]bool)
+	for start != "" && len(versions) < limit {
+		if len(start) != 64 || seen[start] {
+			return nil, "", errors.New("invalid artifact revision chain")
+		}
+		seen[start] = true
+		record, _, err := s.read(ctx, workspace, collection, name, start)
+		if err != nil {
+			return nil, "", err
+		}
+		versions = append(versions, artifactVersion{ID: start, Record: record})
+		start = record.Parent
+	}
+	return versions, start, nil
+}
+
+type artifactVersion struct {
+	ID     string                          `json:"id"`
+	Record revisioncontract.RevisionRecord `json:"record"`
+}
+
+// artifactDocuments pages the index without the revision document count limit.
+func artifactDocuments(ctx context.Context, index *revisionStore, workspace, collection, after string, limit int) ([]string, string, error) {
+	if index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) || (after != "" && !artifactIdentifier.MatchString(after)) || limit < 1 || limit > 100 {
+		return nil, "", errors.New("invalid artifact list input")
+	}
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if err := index.ready(ctx); err != nil {
+		return nil, "", err
+	}
+	rows, err := index.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT document FROM operable_revision_head WHERE workspace=? AND product=? AND document>? ORDER BY document LIMIT ?`, Args: []any{workspace, artifactProduct(collection), after, limit + 1}, Consistency: index.index.readConsistency()})
+	if err != nil {
+		return nil, "", err
+	}
+	ids := make([]string, 0, len(rows.Rows))
+	for _, row := range rows.Rows {
+		if len(row) != 1 {
+			return nil, "", errors.New("invalid artifact list record")
+		}
+		id, ok := row[0].(string)
+		if !ok || !artifactIdentifier.MatchString(id) {
+			return nil, "", errors.New("invalid artifact list record")
+		}
+		ids = append(ids, id)
+	}
+	next := ""
+	if len(ids) > limit {
+		ids = ids[:limit]
+		next = ids[len(ids)-1]
+	}
+	return ids, next, nil
+}
