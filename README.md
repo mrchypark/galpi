@@ -1,7 +1,7 @@
 # Galpi
 
 Galpi is a standalone service for immutable artifact revisions and immutable
-release manifests. It does not depend on Operable, Grant, or Exposure.
+release manifests.
 
 The service has no authentication or authorization layer. Clients call its API
 directly. `workspace` and `collection` name an artifact namespace. They do not
