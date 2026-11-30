@@ -1,8 +1,7 @@
 # Artifact service
 
 The artifact service is a standalone service for immutable artifact revisions
-and releases. It has no authentication or authorization layer. It does not
-depend on Galpi, Grant, or Exposure.
+and releases. It has no authentication or authorization layer.
 
 Clients call the API directly. `workspace` and `collection` identify an
 artifact namespace. They do not provide access control. Put the service on a
@@ -72,13 +71,3 @@ does not establish recovery from a process killed during a write or from a real
 cloud service outage. The archive, artifact bodies, and pending/resolved journals
 must all remain available for recovery. Maintain the single-writer requirement
 while recovering or replacing an instance.
-
-## Page and Wiki
-
-Page and Wiki keep their own draft, publish, restore, and data rules. Their
-existing revision records are not converted into Artifact records. The
-standalone service does not change, read, or migrate Page or Wiki data.
-
-An earlier artifact prototype used `galpi-storage`. Its artifact data and
-pending journals are not migrated automatically. Plan and verify a transfer
-before you retire an instance that contains prototype data.
