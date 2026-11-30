@@ -85,6 +85,30 @@ adapters. It checks recovery of bodies, releases, activation generation,
 rollback history, idempotent retries, and later writes. It does not establish
 parity with cloud services or recovery from a process killed during a write.
 
+## Release
+
+Push a `vMAJOR.MINOR.PATCH` tag for a commit already included in `main`. After its tests
+and builds succeed, the release workflow builds `linux/amd64` and
+`linux/arm64`, pushes `ghcr.io/mrchypark/galpi:vMAJOR.MINOR.PATCH`, and creates
+a GitHub Release. It does not publish a `latest` tag or support prereleases.
+
+For example, tag the current clean commit and push the tag:
+
+```sh
+git status --short
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
+```
+
+Pull the release image with:
+
+```sh
+docker pull ghcr.io/mrchypark/galpi:v0.1.0
+```
+
+Configure package visibility in GitHub Packages. The release workflow does not
+make the package public.
+
 ## Repository paths
 
 - `cmd/galpi`: service command.
