@@ -287,16 +287,15 @@ func (s *artifactReleaseStore) executeConfirmed(ctx context.Context, pending pen
 		return rhiza.ExecuteResponse{}, errors.New("artifact release intent exceeds limit")
 	}
 	key := revisionHash([]byte(pending.Request.RequestID))
-	digest, found, err := journalReceipt(ctx, s.index, artifactReleasePendingKind, key)
+	_, found, err := journalReceipt(ctx, s.index, artifactReleasePendingKind, key)
 	if err != nil {
 		return rhiza.ExecuteResponse{}, err
 	}
 	if found {
-		if digest != revisionHash(data) {
-			return rhiza.ExecuteResponse{}, errRevisionConflict
-		}
 		// A receipt records a proven outcome, which may be a conflict. Query
 		// canonical state rather than executing the same ID with new contents.
+		// NodeID is included in old receipt digests, so a matching canonical
+		// result must also allow a retry through a different voter.
 		result := rhiza.ExecuteResponse{Status: rhiza.MutationCommitted}
 		if pending.Manifest != "" {
 			_, err = s.releaseAfterMutation(ctx, pending.Workspace, pending.Collection, pending.ReleaseID, pending.Manifest, result)
@@ -316,6 +315,13 @@ func (s *artifactReleaseStore) executeConfirmed(ctx context.Context, pending pen
 	if err := s.objects.PutIfAbsent(ctx, artifactReleasePendingKind+"/"+key, data); err != nil {
 		existing, readErr := s.objects.Get(ctx, artifactReleasePendingKind+"/"+key)
 		if readErr == nil && !bytes.Equal(existing, data) {
+			var other pendingArtifactRelease
+			if json.Unmarshal(existing, &other) == nil {
+				other.NodeID = pending.NodeID
+				if reflect.DeepEqual(other, pending) {
+					return rhiza.ExecuteResponse{}, errors.New("artifact release operation is in progress on another voter")
+				}
+			}
 			return rhiza.ExecuteResponse{}, errRevisionConflict
 		}
 		s.uncertain = fmt.Errorf("write durable pending artifact release: %w", err)
@@ -465,7 +471,7 @@ func (s *artifactReleaseStore) resolvePending(ctx context.Context, pending pendi
 	if err != nil {
 		return fmt.Errorf("resolve artifact release mutation: %w", err)
 	}
-	if resolved.State != network.ResolveExecuteRetained || resolved.Durability != network.ResolveExecuteDurabilityConfirmed || resolved.Receipt == nil || resolved.Receipt.Status != rhiza.MutationCommitted {
+	if !s.index.usableResolution(resolved) {
 		if resolved.State == network.ResolveExecuteUnknownOrExpired {
 			return s.retryExpiredPending(ctx, pending)
 		}
@@ -509,8 +515,32 @@ func (s *artifactReleaseStore) ready(ctx context.Context) error {
 		}
 		return nil
 	}
-	data, err := s.objects.Get(ctx, artifactReleasePendingKind+"/"+revisionHash([]byte(s.pending.Request.RequestID)))
-	if err != nil || len(data) > 64<<10 {
+	key := revisionHash([]byte(s.pending.Request.RequestID))
+	data, err := s.objects.Get(ctx, artifactReleasePendingKind+"/"+key)
+	if err != nil {
+		if !errors.Is(err, errRevisionObjectNotFound) {
+			return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
+		}
+		expected, marshalErr := json.Marshal(s.pending)
+		digest, found, receiptErr := journalReceipt(ctx, s.index, artifactReleasePendingKind, key)
+		if marshalErr != nil || receiptErr != nil || !found || digest != revisionHash(expected) {
+			return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
+		}
+		if err := s.confirmAndMarkResolved(ctx, *s.pending, rhiza.ExecuteResponse{Status: rhiza.MutationCommitted}); err != nil {
+			if errors.Is(err, errRevisionConflict) {
+				s.uncertain = nil
+				s.pending = nil
+				s.pendingExecutionStarted = false
+				return err
+			}
+			return fmt.Errorf("%w: %v", s.uncertain, err)
+		}
+		s.uncertain = nil
+		s.pending = nil
+		s.pendingExecutionStarted = false
+		return nil
+	}
+	if len(data) > 64<<10 {
 		return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
 	}
 	var durable pendingArtifactRelease

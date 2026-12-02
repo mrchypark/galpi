@@ -162,7 +162,10 @@ func (h artifactHTTPHandler) write(w http.ResponseWriter, r *http.Request, ws, c
 		return
 	}
 	var in ArtifactWrite
-	if !artifactHTTPDecode(w, r, &in) || !artifactHTTPRevision(in.Parent) || !artifactHTTPID(in.Operation) {
+	if !artifactHTTPDecode(w, r, &in) {
+		return
+	}
+	if !artifactHTTPRevision(in.Parent) || !artifactHTTPID(in.Operation) {
 		http.Error(w, "invalid artifact write", 400)
 		return
 	}
@@ -181,7 +184,11 @@ func (h artifactHTTPHandler) read(w http.ResponseWriter, r *http.Request, ws, co
 		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !artifactHTTPNoBody(w, r) || !artifactHTTPNoQuery(w, r) || !artifactHTTPRevision(id) || id == "" {
+	if !artifactHTTPNoBody(w, r) || !artifactHTTPNoQuery(w, r) {
+		return
+	}
+	if !artifactHTTPRevision(id) || id == "" {
+		http.Error(w, "invalid artifact revision", http.StatusBadRequest)
 		return
 	}
 	out, e := h.callbacks.ReadArtifact(r.Context(), ws, col, name, id)
@@ -252,7 +259,10 @@ func (h artifactHTTPHandler) createRelease(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var in ArtifactReleaseView
-	if !artifactHTTPDecode(w, r, &in) || !artifactHTTPRelease(in, ws, col) {
+	if !artifactHTTPDecode(w, r, &in) {
+		return
+	}
+	if !artifactHTTPRelease(in, ws, col) {
 		http.Error(w, "invalid release input", 400)
 		return
 	}
@@ -354,7 +364,10 @@ func (h artifactHTTPHandler) activate(w http.ResponseWriter, r *http.Request, ws
 		ExpectedGeneration int64  `json:"expected_generation"`
 		Operation          string `json:"operation"`
 	}
-	if !artifactHTTPDecode(w, r, &in) || !artifactHTTPID(in.ReleaseID) || !artifactHTTPID(in.Operation) || in.ExpectedGeneration < 0 {
+	if !artifactHTTPDecode(w, r, &in) {
+		return
+	}
+	if !artifactHTTPID(in.ReleaseID) || !artifactHTTPID(in.Operation) || in.ExpectedGeneration < 0 {
 		http.Error(w, "invalid activation input", 400)
 		return
 	}
@@ -451,8 +464,12 @@ func artifactHTTPJSONRequest(w http.ResponseWriter, r *http.Request) bool {
 }
 func artifactHTTPDecode(w http.ResponseWriter, r *http.Request, out any) bool {
 	raw, e := io.ReadAll(io.LimitReader(r.Body, artifactHTTPMaxBody+1))
-	if e != nil || len(raw) > artifactHTTPMaxBody {
+	if e != nil {
 		http.Error(w, "invalid JSON body", 400)
+		return false
+	}
+	if len(raw) > artifactHTTPMaxBody {
+		http.Error(w, "request body exceeds size limit", http.StatusRequestEntityTooLarge)
 		return false
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))

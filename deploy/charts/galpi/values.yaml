@@ -3,10 +3,15 @@ enabled: false
 image:
   repository: ""
   tag: ""
+  digest: ""
   pullPolicy: IfNotPresent
 
 artifact:
   port: 8101
+  durability: async
+  gc:
+    interval: "1h"
+    limit: 100
   rhizaDir: /data/rhiza
   objectConfigMap: ""
   objectSecret: ""
@@ -17,6 +22,28 @@ artifact:
 startupProbe:
   periodSeconds: 3
   failureThreshold: 60
+
+networkPolicy:
+  enabled: false
+  allowedSources: []
+
+rhiza:
+  cluster:
+    enabled: false
+    clusterID: ""
+    existingSecret: ""
+    clusterMembersKey: cluster-members
+    peerTokensKey: peer-tokens
+    adminTokenKey: admin-token
+    peerPort: 8102
+    topologySpread:
+      # Set to ScheduleAnyway only for single-node development clusters.
+      whenUnsatisfiable: DoNotSchedule
+    storage:
+      accessModes:
+        - ReadWriteOnce
+      size: 10Gi
+      storageClass: ""
 
 resources: {}
 nodeSelector: {}

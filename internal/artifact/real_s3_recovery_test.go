@@ -294,7 +294,7 @@ func TestArtifactRealS3Recovery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("list %s: %v", kind, err)
 		}
-		if kind == "resolved" && len(keys) == 1 && keys[0] == journalFenceKey {
+		if kind == "resolved" && onlyDowngradeFenceKeys(keys) {
 			continue
 		}
 		if len(keys) != 0 {

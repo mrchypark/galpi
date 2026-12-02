@@ -6,6 +6,10 @@
 {{- printf "%s-%s" .Release.Name (include "artifact.name" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{- define "artifact.peerServiceName" -}}
+{{- printf "%s-peer" (include "artifact.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
 {{- define "artifact.labels" -}}
 app.kubernetes.io/name: {{ include "artifact.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}

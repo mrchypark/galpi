@@ -45,6 +45,23 @@ func (s artifactStore) append(ctx context.Context, workspace, collection, name, 
 	} else if !errors.Is(err, errRevisionNotFound) {
 		return "", err
 	}
+	// Avoid uploading a body for a parent that is already known to be stale.
+	// Append still checks the parent atomically because it can change here.
+	head, headErr := s.index.Head(ctx, workspace, product, name)
+	if headErr != nil && !errors.Is(headErr, errRevisionNotFound) {
+		return "", headErr
+	}
+	if errors.Is(headErr, errRevisionNotFound) {
+		head = ""
+	}
+	if head != parent {
+		if id, err := check(); err == nil {
+			return id, nil
+		} else if !errors.Is(err, errRevisionNotFound) {
+			return "", err
+		}
+		return "", errRevisionConflict
+	}
 	id, err := s.index.Append(ctx, record, body)
 	if errors.Is(err, errRevisionConflict) {
 		if prior, lookupErr := check(); lookupErr == nil {
@@ -90,7 +107,15 @@ func (s artifactStore) versions(ctx context.Context, workspace, collection, name
 			return nil, "", errors.New("invalid artifact revision chain")
 		}
 		seen[start] = true
-		record, _, err := s.read(ctx, workspace, collection, name, start)
+		var record revisioncontract.RevisionRecord
+		var err error
+		if index, ok := s.index.(interface {
+			metadata(context.Context, string, string, string, string) (revisioncontract.RevisionRecord, error)
+		}); ok {
+			record, err = index.metadata(ctx, workspace, artifactProduct(collection), name, start)
+		} else {
+			record, _, err = s.read(ctx, workspace, collection, name, start)
+		}
 		if err != nil {
 			return nil, "", err
 		}
