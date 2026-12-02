@@ -13,11 +13,31 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"google.golang.org/api/googleapi"
 )
 
 type blobMemoryStore struct {
 	mu      sync.Mutex
 	objects map[string][]byte
+}
+
+type gcsFlowWriter struct {
+	writeErr error
+	closeErr error
+	closed   error
+}
+
+func (w *gcsFlowWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+func (w *gcsFlowWriter) Close() error { return w.closeErr }
+func (w *gcsFlowWriter) CloseWithError(err error) error {
+	w.closed = err
+	return nil
 }
 
 func (s *blobMemoryStore) put(_ context.Context, workspace, hash string, file *os.File, size int64) (bool, error) {
@@ -171,5 +191,45 @@ func TestBlobHTTPReadsBlobAfterUploadLimitIsReduced(t *testing.T) {
 	download.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hex.EncodeToString(sum[:]), nil))
 	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), body) {
 		t.Fatalf("reduced-limit read status=%d body=%q", w.Code, w.Body.Bytes())
+	}
+}
+
+func TestGCSWriteFlowVerifiesPreconditionFailures(t *testing.T) {
+	conflict := &googleapi.Error{Code: http.StatusPreconditionFailed}
+	collision := errors.New("immutable revision object collision")
+	for _, tc := range []struct {
+		name     string
+		writer   gcsFlowWriter
+		verify   error
+		want     error
+		created  bool
+		verified bool
+	}{
+		{name: "write conflict", writer: gcsFlowWriter{writeErr: conflict}, verified: true},
+		{name: "close conflict", writer: gcsFlowWriter{closeErr: conflict}, verified: true},
+		{name: "collision", writer: gcsFlowWriter{writeErr: conflict}, verify: collision, want: collision, verified: true},
+		{name: "other write error", writer: gcsFlowWriter{writeErr: &googleapi.Error{Code: http.StatusInternalServerError}}, want: &googleapi.Error{Code: http.StatusInternalServerError}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := tc.writer
+			verified := false
+			created, err := writeGCSIfAbsent(context.Background(), &writer, strings.NewReader("body"), func(context.Context) error {
+				verified = true
+				return tc.verify
+			})
+			if created != tc.created || verified != tc.verified {
+				t.Fatalf("created=%v verified=%v", created, verified)
+			}
+			if tc.want == nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, tc.want) && (err == nil || err.Error() != tc.want.Error()) {
+				t.Fatalf("err=%v want=%v", err, tc.want)
+			}
+			if tc.writer.writeErr != nil && writer.closed == nil {
+				t.Fatal("write failure did not close the writer with its error")
+			}
+		})
 	}
 }
