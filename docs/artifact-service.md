@@ -21,11 +21,12 @@ The API root is `/api/v1/artifact/workspaces/{workspace}/collections/{collection
 - `PUT /artifacts/{name}` writes JSON with `parent`, `operation`, and
   base64-encoded `body`. Use an empty `parent` for the first revision and the
   current head thereafter. Reuse an `operation` only for the same retry.
-  The complete JSON request is limited to 1 MiB. Because `body` is base64,
-  the maximum body is less than 768 KiB and depends on the other fields. Larger
-  requests receive HTTP 413.
+  Optional `actor` and `action` fields record caller-provided history; they are
+  not authentication. The decoded body limit defaults to 3 MiB. Requests that
+  exceed it receive HTTP 413.
 - `GET /artifacts`, `/artifacts/{name}/head`, `/artifacts/{name}/versions`, and
   `/artifacts/{name}/revisions/{revision}` list or read artifacts and revisions.
+  `GET /artifacts/{name}?operation={operation}` finds an operation for retries.
 - `POST /releases` creates a release with an `id` and `references`. Each
   reference contains an artifact `name` and exact `revision` ID.
 - `GET /releases` lists immutable release IDs, including releases that were never active. It accepts `cursor` and `limit`.
@@ -33,6 +34,26 @@ The API root is `/api/v1/artifact/workspaces/{workspace}/collections/{collection
 - `PUT /active` sends `{ "release_id": "release-id", "expected_generation": 0, "operation": "unique-id" }`.
   Use generation zero for the first activation. Later requests use the returned generation.
 - `GET /history` lists activation history. List and history endpoints accept `cursor` and `limit`.
+
+Raw binary content uses `POST /api/v1/blobs/workspaces/{workspace}` with the
+bytes as the request body. The response identifies the content by SHA-256.
+`GET /api/v1/blobs/workspaces/{workspace}/{sha256}` reads it and supports byte
+ranges. Blobs are immutable and scoped by workspace; this scope is not access
+control. The service does not automatically delete blobs.
+
+Set `ARTIFACT_REVISION_MAX_BYTES` and `ARTIFACT_BLOB_MAX_BYTES` to configure
+the maximum decoded revision and uploaded blob sizes in bytes. Defaults are
+3 MiB and 256 MiB. Each accepts an integer from 1 to 1 GiB. Lowering the blob
+upload limit does not prevent reads of blobs already stored within the 1 GiB
+maximum. Lowering the revision upload limit also preserves reads of previously
+stored revisions up to the 1 GiB maximum.
+
+Blob transfers stage data on local temporary storage. The service allows two
+concurrent transfers and verifies a whole blob before serving it, even for a
+range request. Reserve at least twice the maximum existing blob size for the
+temporary directory. The Helm chart defaults to 2 GiB and exposes
+`artifact.tempStorageSize`; increase it when needed. Uploads have a 30-minute
+read deadline.
 
 ## Persistence and recovery
 

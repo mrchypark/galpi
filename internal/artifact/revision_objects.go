@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -269,21 +270,48 @@ func verifyExistingRevision(ctx context.Context, store revisionObjects, key stri
 	return nil
 }
 
+func verifyGCSPreconditionFailed(ctx context.Context, err error, verify func(context.Context) error) (bool, error) {
+	var apiErr *googleapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusPreconditionFailed {
+		return false, err
+	}
+	return true, verify(ctx)
+}
+
+type gcsConditionalWriter interface {
+	io.Writer
+	Close() error
+	CloseWithError(error) error
+}
+
+func writeGCSIfAbsent(ctx context.Context, writer gcsConditionalWriter, body io.Reader, verify func(context.Context) error) (bool, error) {
+	_, writeErr := io.Copy(writer, body)
+	if writeErr != nil {
+		_ = writer.CloseWithError(writeErr)
+		if handled, result := verifyGCSPreconditionFailed(ctx, writeErr, verify); handled {
+			return false, result
+		}
+		return false, writeErr
+	}
+	closeErr := writer.Close()
+	if handled, result := verifyGCSPreconditionFailed(ctx, closeErr, verify); handled {
+		return false, result
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	return true, nil
+}
+
 func (s *gcsRevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
 	name, err := revisionObjectKey(s.prefix, key)
 	if err != nil {
 		return err
 	}
 	writer := s.client.Bucket(s.bucket).Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
-	if _, err = writer.Write(body); err != nil {
-		_ = writer.CloseWithError(err)
-		return err
-	}
-	err = writer.Close()
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) && apiErr.Code == 412 {
+	_, err = writeGCSIfAbsent(ctx, writer, bytes.NewReader(body), func(ctx context.Context) error {
 		return verifyExistingRevision(ctx, s, key, body)
-	}
+	})
 	return err
 }
 func (s *gcsRevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {

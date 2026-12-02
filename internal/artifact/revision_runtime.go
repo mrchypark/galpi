@@ -57,7 +57,14 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 	if cfg.DataDir != store.dir || contentPrefix == "" {
 		return nil, nil, errors.New("revision storage must use the application's Rhiza directory")
 	}
-	objects, closer, err := newRevisionObjects(ctx, cfg, contentPrefix)
+	limit, err := artifactRevisionBodyLimit()
+	if err != nil {
+		return nil, nil, err
+	}
+	// The configured limit fences new writes only. Existing immutable bodies
+	// remain readable through the documented storage hard maximum after a
+	// rollout lowers that write limit.
+	objects, closer, err := newRevisionObjectsWithLimit(ctx, cfg, contentPrefix, maxConfiguredBodyBytes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -68,6 +75,7 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 		}
 		return nil, nil, err
 	}
+	index.bodyLimit = limit
 	return index, closer, nil
 }
 
