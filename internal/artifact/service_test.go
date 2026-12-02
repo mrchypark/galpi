@@ -64,7 +64,7 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	var first, second struct {
 		Revision string `json:"revision"`
 	}
-	request(http.MethodPut, base+"/artifacts/home", ArtifactWrite{Operation: "write-one", Body: []byte("one")}, http.StatusOK, &first)
+	request(http.MethodPut, base+"/artifacts/home", ArtifactWrite{Operation: "write-one:committed", Action: "knowledge:write", Actor: "operable.user+1", Body: []byte("one")}, http.StatusOK, &first)
 	request(http.MethodPut, base+"/artifacts/home", ArtifactWrite{Parent: first.Revision, Operation: "write-two", Body: []byte("two")}, http.StatusOK, &second)
 	if len(first.Revision) != 64 || len(second.Revision) != 64 || first.Revision == second.Revision {
 		t.Fatalf("revisions=%q,%q", first.Revision, second.Revision)
@@ -84,6 +84,19 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	request(http.MethodGet, fmt.Sprintf("%s/artifacts/home/revisions/%s", base, first.Revision), nil, http.StatusOK, &read)
 	if read.Revision != first.Revision || string(read.Body) != "one" {
 		t.Fatalf("first revision=%+v", read)
+	}
+	if read.Record.Operation != "write-one:committed" || read.Record.Action != "knowledge:write" || read.Record.Actor != "operable.user+1" {
+		t.Fatalf("first record=%+v", read.Record)
+	}
+	var secondRead ArtifactBody
+	request(http.MethodGet, fmt.Sprintf("%s/artifacts/home/revisions/%s", base, second.Revision), nil, http.StatusOK, &secondRead)
+	if secondRead.Record.Action != "artifact.write" || secondRead.Record.Actor != "anonymous" {
+		t.Fatalf("default record=%+v", secondRead.Record)
+	}
+	var byOperation ArtifactBody
+	request(http.MethodGet, base+"/artifacts/home?operation=write-one%3Acommitted", nil, http.StatusOK, &byOperation)
+	if byOperation.Revision != first.Revision || string(byOperation.Body) != "one" || byOperation.Record != read.Record {
+		t.Fatalf("operation lookup=%+v", byOperation)
 	}
 	var versions struct {
 		Versions []artifactVersion `json:"versions"`

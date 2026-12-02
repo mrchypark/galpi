@@ -12,6 +12,8 @@ import (
 )
 
 var artifactIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var artifactMetadata = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/-]*$`)
+var artifactActor = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]{0,255}$`)
 
 // artifactStore uses the revision index for immutable bodies and head CAS.
 type artifactStore struct {
@@ -25,11 +27,15 @@ func validArtifactScope(workspace, collection, name string) bool {
 }
 
 func (s artifactStore) append(ctx context.Context, workspace, collection, name, parent, operation, actor string, body []byte) (string, error) {
-	if s.index == nil || !validArtifactScope(workspace, collection, name) || !artifactIdentifier.MatchString(operation) || actor == "" {
+	return s.appendWithMetadata(ctx, workspace, collection, name, parent, operation, "artifact.write", actor, body)
+}
+
+func (s artifactStore) appendWithMetadata(ctx context.Context, workspace, collection, name, parent, operation, action, actor string, body []byte) (string, error) {
+	if s.index == nil || !validArtifactScope(workspace, collection, name) || !artifactHTTPRevision(parent) || !artifactHTTPMetadata(operation) || !artifactHTTPMetadata(action) || !artifactHTTPActor(actor) {
 		return "", errors.New("invalid artifact input")
 	}
 	product := artifactProduct(collection)
-	record := revisioncontract.RevisionRecord{Workspace: workspace, Product: product, Document: name, Parent: parent, Operation: operation, Action: "artifact.write", Actor: actor}
+	record := revisioncontract.RevisionRecord{Workspace: workspace, Product: product, Document: name, Parent: parent, Operation: operation, Action: action, Actor: actor}
 	check := func() (string, error) {
 		id, previous, previousBody, err := s.index.Operation(ctx, workspace, product, name, operation)
 		if err != nil {
@@ -71,6 +77,13 @@ func (s artifactStore) append(ctx context.Context, workspace, collection, name, 
 		}
 	}
 	return id, err
+}
+
+func (s artifactStore) operation(ctx context.Context, workspace, collection, name, operation string) (string, revisioncontract.RevisionRecord, []byte, error) {
+	if s.index == nil || !validArtifactScope(workspace, collection, name) || !artifactHTTPMetadata(operation) {
+		return "", revisioncontract.RevisionRecord{}, nil, errors.New("invalid artifact input")
+	}
+	return s.index.Operation(ctx, workspace, artifactProduct(collection), name, operation)
 }
 
 func (s artifactStore) read(ctx context.Context, workspace, collection, name, revision string) (revisioncontract.RevisionRecord, []byte, error) {

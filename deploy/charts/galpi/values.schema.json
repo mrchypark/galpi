@@ -19,6 +19,9 @@
       "required": ["port", "rhizaDir", "objectConfigMap", "objectSecret", "objectConfigKey", "objectPrefix", "caConfigMap"],
       "properties": {
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "tempStorageSize": {"type": "string", "minLength": 1},
+        "revisionMaxBytes": {"type": "integer", "minimum": 1, "maximum": 1073741824},
+        "blobMaxBytes": {"type": "integer", "minimum": 1, "maximum": 1073741824},
         "durability": {"enum": ["async", "before-ack"]},
         "gc": {
           "type": "object",

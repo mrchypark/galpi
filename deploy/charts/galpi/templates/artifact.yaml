@@ -106,6 +106,10 @@ spec:
               value: {{ .Values.artifact.gc.interval | quote }}
             - name: ARTIFACT_GC_LIMIT
               value: {{ .Values.artifact.gc.limit | quote }}
+            - name: ARTIFACT_REVISION_MAX_BYTES
+              value: {{ printf "%.0f" (float64 .Values.artifact.revisionMaxBytes) | quote }}
+            - name: ARTIFACT_BLOB_MAX_BYTES
+              value: {{ printf "%.0f" (float64 .Values.artifact.blobMaxBytes) | quote }}
             - name: ARTIFACT_RHIZA_MODE
               value: cluster
             - name: RHIZA_NODE_ID
@@ -194,7 +198,7 @@ spec:
                 path: object-store.json
         - name: tmp
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: {{ .Values.artifact.tempStorageSize | quote }}
         {{- if .Values.artifact.caConfigMap }}
         - name: local-ca
           configMap:
@@ -298,6 +302,10 @@ spec:
               value: {{ .Values.artifact.gc.interval | quote }}
             - name: ARTIFACT_GC_LIMIT
               value: {{ .Values.artifact.gc.limit | quote }}
+            - name: ARTIFACT_REVISION_MAX_BYTES
+              value: {{ printf "%.0f" (float64 .Values.artifact.revisionMaxBytes) | quote }}
+            - name: ARTIFACT_BLOB_MAX_BYTES
+              value: {{ printf "%.0f" (float64 .Values.artifact.blobMaxBytes) | quote }}
             {{- if .Values.artifact.caConfigMap }}
             - name: SSL_CERT_FILE
               value: /etc/artifact/ca/ca-certificates.crt
@@ -360,7 +368,7 @@ spec:
                 path: object-store.json
         - name: tmp
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: {{ .Values.artifact.tempStorageSize | quote }}
         {{- if .Values.artifact.caConfigMap }}
         - name: local-ca
           configMap:
