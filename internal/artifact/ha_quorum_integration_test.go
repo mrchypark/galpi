@@ -26,7 +26,14 @@ func TestArtifactRevisionHAQuorumIntegration(t *testing.T) {
 	defer cancel()
 
 	bucket := fmt.Sprintf("artifact-ha-quorum-%d", time.Now().UnixNano())
-	client, err := minio.New(endpoint.Host, &minio.Options{Creds: credentials.NewStaticV4("test", "test", ""), Region: "us-east-1"})
+	access, secret := "test", "test"
+	if os.Getenv("ARTIFACT_TEST_HA_REAL_S3") == "1" {
+		access, secret = os.Getenv("GALPI_TEST_REAL_S3_ACCESS_KEY"), os.Getenv("GALPI_TEST_REAL_S3_SECRET_KEY")
+		if access == "" || secret == "" {
+			t.Fatal("real HA storage credentials are required")
+		}
+	}
+	client, err := minio.New(endpoint.Host, &minio.Options{Creds: credentials.NewStaticV4(access, secret, ""), Region: "us-east-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +220,12 @@ func TestArtifactRevisionHAQuorumIntegration(t *testing.T) {
 	}
 	if _, err := artifacts[2].append(ctx, workspace, collection, "lost-ack", "", "lost-ack-operation", "tester", []byte("durable")); err == nil {
 		t.Fatal("accepted a write with a lost acknowledgement")
+	}
+	if _, err := newRevisionStore(ctx, stores[0], objects); err != nil {
+		t.Fatalf("foreign peer confirm and compact lost acknowledgement: %v", err)
+	}
+	if err := indexes[2].Ready(ctx); err != nil {
+		t.Fatalf("owner recovered after foreign journal compaction: %v", err)
 	}
 
 	if err := stores[2].Close(); err != nil {

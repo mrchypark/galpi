@@ -169,6 +169,131 @@ func TestArtifactReleaseStoreRetriesAbsentPendingIntentBeforeExecute(t *testing.
 	}
 }
 
+func TestArtifactReleaseOwnerRecoversCompactedPendingReceipt(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	index, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := newArtifactReleaseStore(ctx, artifactStore{index: index}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute := owner.execute
+	owner.execute = func(ctx context.Context, request rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+		if _, err := execute(ctx, request); err != nil {
+			return rhiza.ExecuteResponse{}, err
+		}
+		return rhiza.ExecuteResponse{}, errors.New("lost execute acknowledgement")
+	}
+	if _, err := owner.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "compacted", References: []ArtifactReleaseReference{}}); err == nil {
+		t.Fatal("accepted lost execute acknowledgement")
+	}
+	if owner.pending == nil || !owner.pendingExecutionStarted {
+		t.Fatal("owner did not retain its uncertain pending intent")
+	}
+	pending := *owner.pending
+	peer := releaseRecoveryStore(index, objects, index.index.db.ResolveExecute)
+	if err := peer.confirmAndMarkResolved(ctx, pending, rhiza.ExecuteResponse{Status: rhiza.MutationCommitted}); err != nil {
+		t.Fatalf("peer confirmation: %v", err)
+	}
+	key := revisionHash([]byte(pending.Request.RequestID))
+	if _, err := objects.Get(ctx, artifactReleasePendingKind+"/"+key); !errors.Is(err, errRevisionObjectNotFound) {
+		t.Fatalf("pending journal remains: %v", err)
+	}
+	if _, found, err := journalReceipt(ctx, db, artifactReleasePendingKind, key); err != nil || !found {
+		t.Fatalf("receipt found=%v err=%v", found, err)
+	}
+
+	got, err := owner.ReadRelease(ctx, "w", "pages", "compacted")
+	if err != nil || got.ID != "compacted" {
+		t.Fatalf("owner did not recover compacted receipt: release=%+v err=%v", got, err)
+	}
+	if owner.pending != nil || owner.uncertain != nil {
+		t.Fatalf("owner remains uncertain: pending=%+v uncertain=%v", owner.pending, owner.uncertain)
+	}
+}
+
+func TestArtifactReleaseOwnerRejectsInvalidCompactedPending(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		mutate  func(*revisionTestObjects, string, []byte)
+		receipt []byte
+	}{
+		{
+			name: "mismatched receipt",
+			mutate: func(objects *revisionTestObjects, key string, _ []byte) {
+				objects.mu.Lock()
+				delete(objects.objects, key)
+				objects.mu.Unlock()
+			},
+			receipt: []byte("different pending intent"),
+		},
+		{
+			name: "oversized object",
+			mutate: func(objects *revisionTestObjects, key string, _ []byte) {
+				objects.mu.Lock()
+				objects.objects[key] = make([]byte, 64<<10+1)
+				objects.mu.Unlock()
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			objects := &revisionTestObjects{objects: map[string][]byte{}}
+			index, err := newRevisionStore(ctx, db, objects)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, err := newArtifactReleaseStore(ctx, artifactStore{index: index}, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			execute := owner.execute
+			owner.execute = func(ctx context.Context, request rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+				if _, err := execute(ctx, request); err != nil {
+					return rhiza.ExecuteResponse{}, err
+				}
+				return rhiza.ExecuteResponse{}, errors.New("lost execute acknowledgement")
+			}
+			if _, err := owner.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "invalid", References: []ArtifactReleaseReference{}}); err == nil {
+				t.Fatal("accepted lost execute acknowledgement")
+			}
+			pending := *owner.pending
+			data, err := json.Marshal(pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := artifactReleasePendingKind + "/" + revisionHash([]byte(pending.Request.RequestID))
+			receipt := data
+			if test.receipt != nil {
+				receipt = test.receipt
+			}
+			if err := recordJournalReceipt(ctx, db, artifactReleasePendingKind, strings.TrimPrefix(key, artifactReleasePendingKind+"/"), receipt); err != nil {
+				t.Fatal(err)
+			}
+			test.mutate(objects, key, data)
+			if _, err := owner.ReadRelease(ctx, "w", "pages", "invalid"); err == nil {
+				t.Fatal("accepted invalid compacted pending intent")
+			}
+			if owner.pending == nil || owner.uncertain == nil {
+				t.Fatalf("invalid journal cleared owner uncertainty: pending=%+v uncertain=%v", owner.pending, owner.uncertain)
+			}
+		})
+	}
+}
+
 func TestArtifactReleaseRecoveryExpiredReceiptUsesCanonicalState(t *testing.T) {
 	ctx := context.Background()
 	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))

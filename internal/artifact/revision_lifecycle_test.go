@@ -2,8 +2,10 @@ package artifact
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mrchypark/galpi/internal/revision"
@@ -13,6 +15,26 @@ import (
 
 func lifecycleRevisionRecord(operation string) revision.RevisionRecord {
 	return revision.RevisionRecord{Workspace: "w", Product: "artifact:c", Document: "d", Operation: operation, Action: "artifact.write", Actor: "tester"}
+}
+
+func TestValidatePendingRevisionAcceptsV011Journal(t *testing.T) {
+	record := lifecycleRevisionRecord("legacy-pending")
+	record.BodyHash = revisionHash([]byte("legacy body"))
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := revisionHash(raw)
+	request := rhiza.ExecuteRequest{
+		RequestID: "revision-" + id[:16] + "-legacy",
+		SQL: `INSERT INTO galpi_revision_head(workspace,product,document,revision,parent,operation,record)
+		SELECT ?,?,?,?,?,?,? WHERE ?='' OR EXISTS (SELECT 1 FROM galpi_revision_head WHERE workspace=? AND product=? AND document=?)
+		ON CONFLICT(workspace,product,document) DO UPDATE SET revision=excluded.revision,parent=excluded.parent,operation=excluded.operation,record=excluded.record WHERE galpi_revision_head.revision=excluded.parent`,
+		Args: []any{record.Workspace, record.Product, record.Document, id, record.Parent, record.Operation, string(raw), record.Parent, record.Workspace, record.Product, record.Document},
+	}
+	if _, err := validatePendingRevision(pendingRevision{Record: record, Revision: id, Request: request}); err != nil {
+		t.Fatalf("v0.1.1 pending journal rejected: %v", err)
+	}
 }
 
 func TestRevisionLifecycleRecoversWhenAsyncArchiveLostReservation(t *testing.T) {
@@ -62,6 +84,93 @@ func TestRevisionAppendReferencesReservedLifecycleBody(t *testing.T) {
 	rows, err := store.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT body_key,body_hash FROM galpi_object_lifecycle WHERE state='referenced'`, Consistency: store.readConsistency()})
 	if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 2 {
 		t.Fatalf("referenced lifecycle row = %#v, %v", rows.Rows, err)
+	}
+}
+
+func TestRevisionAppendRejectsAbandonedLifecycleInitialParent(t *testing.T) {
+	ctx := context.Background()
+	store, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	revisions, err := newRevisionStore(ctx, store, &revisionTestObjects{objects: map[string][]byte{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute := revisions.execute
+	revisions.execute = func(ctx context.Context, request rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+		for _, statement := range request.Statements {
+			if !strings.Contains(statement.SQL, "INSERT INTO galpi_revision_head") {
+				continue
+			}
+			raw, ok := statement.Args[6].(string)
+			if !ok {
+				t.Fatal("initial revision has no body record")
+			}
+			var record revision.RevisionRecord
+			if err := json.Unmarshal([]byte(raw), &record); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := revisions.lifecycle.MarkAbandoned(ctx, record.BodyKey, "test-abandon-initial"); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+		return execute(ctx, request)
+	}
+	record := lifecycleRevisionRecord("abandoned-initial-parent")
+	if _, err := revisions.Append(ctx, record, []byte("body")); err == nil {
+		t.Fatal("append accepted an abandoned initial lifecycle")
+	}
+	rows, err := store.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision FROM galpi_revision_head WHERE workspace=? AND product=? AND document=?`, Args: []any{record.Workspace, record.Product, record.Document}, Consistency: store.readConsistency()})
+	if err != nil || len(rows.Rows) != 0 {
+		t.Fatalf("abandoned initial lifecycle created head: %#v, %v", rows.Rows, err)
+	}
+}
+
+func TestRevisionReadyRejectsMissingPendingWithoutMatchingReceipt(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		recordMismatch bool
+	}{
+		{name: "absent receipt"},
+		{name: "mismatched receipt", recordMismatch: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			store, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			objects := &revisionTestObjects{objects: map[string][]byte{}}
+			revisions, err := newRevisionStore(ctx, store, objects)
+			if err != nil {
+				t.Fatal(err)
+			}
+			revisions.execute = func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+				return rhiza.ExecuteResponse{}, errors.New("lost acknowledgement")
+			}
+			if _, err := revisions.Append(ctx, lifecycleRevisionRecord("missing-pending-"+test.name), []byte("body")); err == nil {
+				t.Fatal("append accepted a lost acknowledgement")
+			}
+			if revisions.pending == nil {
+				t.Fatal("append did not retain pending revision")
+			}
+			key := revisionHash([]byte(revisions.pending.Request.RequestID))
+			if err := objects.Delete(ctx, "pending/"+key); err != nil {
+				t.Fatal(err)
+			}
+			if test.recordMismatch {
+				if err := recordJournalReceipt(ctx, store, "pending", key, []byte("different pending revision")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := revisions.Ready(ctx); err == nil {
+				t.Fatal("ready accepted a missing pending revision without a matching receipt")
+			}
+		})
 	}
 }
 
