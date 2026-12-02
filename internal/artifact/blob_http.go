@@ -17,7 +17,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/minio/minio-go/v7"
-	"google.golang.org/api/googleapi"
 )
 
 const blobHTTPPrefix = "/api/v1/blobs/workspaces/"
@@ -309,20 +308,10 @@ func (s gcsBlobStore) put(ctx context.Context, workspace, hash string, file *os.
 		return false, err
 	}
 	w := s.client.Bucket(s.bucket).Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
-	_, copyErr := io.Copy(w, file)
-	if copyErr != nil {
-		_ = w.CloseWithError(copyErr)
-		return false, copyErr
-	}
-	closeErr := w.Close()
-	if closeErr == nil {
-		return true, nil
-	}
-	var apiErr *googleapi.Error
-	if !errors.As(closeErr, &apiErr) || apiErr.Code != http.StatusPreconditionFailed {
-		return false, closeErr
-	}
-	return false, s.verify(ctx, workspace, hash, size)
+	created, err := writeGCSIfAbsent(ctx, w, file, func(ctx context.Context) error {
+		return s.verify(ctx, workspace, hash, size)
+	})
+	return created, err
 }
 
 func (s gcsBlobStore) open(ctx context.Context, workspace, hash string) (io.ReadCloser, error) {
