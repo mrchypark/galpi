@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +21,9 @@ import (
 )
 
 var (
-	errRevisionConflict = errors.New("revision conflict")
-	errRevisionNotFound = errors.New("revision not found")
+	errRevisionConflict        = errors.New("revision conflict")
+	errRevisionNotFound        = errors.New("revision not found")
+	errRevisionGenerationStale = errors.New("revision generation stale")
 )
 
 // revisionObjects must create objects only if absent and reject an existing
@@ -45,8 +46,13 @@ type revisionStore struct {
 	// pendingBeforeExecute is true only while Append has not called execute.
 	// A failed intent write can be retried safely with the same immutable bytes.
 	pendingBeforeExecute bool
-	execute              func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
-	resolve              func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
+	// pendingKnownNoop is set only by the live owner after a definitive result
+	// and successful lifecycle abandonment; recovery cannot infer it.
+	pendingKnownNoop bool
+	execute          func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
+	resolve          func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
+	lifecycle        *objectLifecycle
+	uploadGeneration *uploadGenerationStore
 }
 
 type pendingRevision struct {
@@ -57,7 +63,16 @@ type pendingRevision struct {
 	CreatedAt        string                  `json:"created_at,omitempty"`
 	AttemptID        string                  `json:"attempt_id,omitempty"`
 	CausationEventID string                  `json:"causation_event_id,omitempty"`
+	LifecycleVersion int                     `json:"lifecycle_version,omitempty"`
+	UploadGeneration int64                   `json:"upload_generation,omitempty"`
 }
+
+const (
+	revisionLifecycleVersion               = 1
+	revisionGenerationJournalVersion       = 2
+	revisionEnrouteJournalVersion          = 3
+	revisionGenerationWindow         int64 = 2
+)
 
 func newRevisionStore(ctx context.Context, index *rhizaStore, objects revisionObjects) (*revisionStore, error) {
 	if index == nil || index.db == nil {
@@ -74,11 +89,10 @@ func newRevisionStoreWithResolver(ctx context.Context, index *rhizaStore, object
 	if nodeID == "" {
 		nodeID = rhizaNodeID
 	}
-	store := &revisionStore{index: index, objects: objects, outbox: newRhizaOutboxStore(index), nodeID: nodeID, execute: index.db.Execute, resolve: resolve}
+	// The standalone service has no event consumer. Preserve old outbox rows
+	// for recovery, but do not create new undeliverable events.
+	store := &revisionStore{index: index, objects: objects, nodeID: nodeID, execute: index.db.Execute, resolve: resolve}
 	if err := ensureJournalReceipts(ctx, index); err != nil {
-		return nil, err
-	}
-	if err := store.recoverDurable(ctx); err != nil {
 		return nil, err
 	}
 	result, err := index.db.Execute(ctx, rhiza.ExecuteRequest{RequestID: rhizaRequestID("revision-schema", "v1"), Statements: []rhiza.SQLStatement{
@@ -93,12 +107,81 @@ func newRevisionStoreWithResolver(ctx context.Context, index *rhizaStore, object
 	if result.Status != rhiza.MutationCommitted {
 		return nil, fmt.Errorf("initialize revision index: mutation status %q", result.Status)
 	}
+	uploadGeneration, err := newUploadGenerationStore(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	store.uploadGeneration = uploadGeneration
+	lifecycle, err := newObjectLifecycle(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	store.lifecycle = lifecycle
+	if err := store.recoverDurable(ctx); err != nil {
+		return nil, err
+	}
 	return store, nil
 }
 
 func revisionHash(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func revisionBodyObjectKey(record revision.RevisionRecord) (string, error) {
+	if !validRevisionHash(record.BodyHash) {
+		return "", errors.New("invalid revision body hash")
+	}
+	if record.BodyKey == "" {
+		return record.BodyHash, nil
+	}
+	if !validRevisionStoredKey(record.BodyKey) {
+		return "", errors.New("invalid revision body key")
+	}
+	if revisionStoredKeyHash(record.BodyKey) != record.BodyHash {
+		return "", errors.New("revision body key hash does not match body hash")
+	}
+	return record.BodyKey, nil
+}
+
+func newRevisionBodyObjectKey(hash string) (string, error) {
+	if !validRevisionHash(hash) {
+		return "", errors.New("invalid revision body hash")
+	}
+	generation := make([]byte, 32)
+	if _, err := rand.Read(generation); err != nil {
+		return "", fmt.Errorf("generate revision body key: %w", err)
+	}
+	return "body/" + hex.EncodeToString(generation) + "/" + hash, nil
+}
+
+func revisionGenerationIdentity(record revision.RevisionRecord) string {
+	return revisionHash([]byte(strings.Join([]string{
+		strconv.Itoa(len(record.Workspace)), record.Workspace,
+		strconv.Itoa(len(record.Product)), record.Product,
+		strconv.Itoa(len(record.Document)), record.Document,
+		strconv.Itoa(len(record.Operation)), record.Operation,
+	}, "\x00")))
+}
+
+func newGeneratedRevisionBodyObjectKey(generation int64, record revision.RevisionRecord) (string, error) {
+	if generation < 0 || !validRevisionHash(record.BodyHash) {
+		return "", errors.New("invalid revision body generation")
+	}
+	nonce := make([]byte, 32)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("generate revision body nonce: %w", err)
+	}
+	return "enroute/v1/" + strconv.FormatInt(generation, 10) + "/" + revisionGenerationIdentity(record) + "/" + hex.EncodeToString(nonce) + "/" + record.BodyHash, nil
+}
+
+func legacyRevisionBodyGeneration(key string) (int64, bool) {
+	generation, _, ok := strings.Cut(strings.TrimPrefix(key, "body/"), "/")
+	if !ok || !strings.HasPrefix(key, "body/") || generation == "" || strings.HasPrefix(generation, "0") {
+		return 0, false
+	}
+	value, err := strconv.ParseInt(generation, 10, 64)
+	return value, err == nil && value > 0
 }
 
 const revisionAppendSQL = `INSERT INTO operable_revision_head(workspace,product,document,revision,parent,operation,record)
@@ -168,7 +251,62 @@ func revisionAppendRequestWithOutbox(outbox *events.OutboxStore, record revision
 	}, nil
 }
 
+func revisionAppendRequestWithLifecycle(lifecycle *objectLifecycle, request rhiza.ExecuteRequest, record revision.RevisionRecord, id string) (rhiza.ExecuteRequest, error) {
+	guard, guardArgs, err := lifecycle.ReferenceGuard(record.BodyKey)
+	if err != nil {
+		return rhiza.ExecuteRequest{}, err
+	}
+	marker, err := lifecycle.ReferenceCommitStatement(record.BodyKey, request.RequestID, id, record)
+	if err != nil {
+		return rhiza.ExecuteRequest{}, err
+	}
+	statements := request.Statements
+	if request.SQL != "" {
+		statements = []rhiza.SQLStatement{{SQL: request.SQL, Args: request.Args}}
+	}
+	if len(statements) == 0 {
+		return rhiza.ExecuteRequest{}, errors.New("revision request has no head statement")
+	}
+	needle := "\n\t\tON CONFLICT"
+	position := strings.Index(statements[0].SQL, needle)
+	if position < 0 {
+		return rhiza.ExecuteRequest{}, errors.New("revision request has no guardable head statement")
+	}
+	head := statements[0]
+	head.SQL = head.SQL[:position] + " AND " + guard + head.SQL[position:]
+	head.Args = append(append([]any(nil), head.Args...), guardArgs...)
+	statements = append([]rhiza.SQLStatement{head, marker}, statements[1:]...)
+	return rhiza.ExecuteRequest{RequestID: request.RequestID, Statements: statements}, nil
+}
+
+// revisionAppendRequestWithGeneration puts an upload-generation precondition
+// before the head CAS and lifecycle reference marking in one Rhiza mutation.
+func revisionAppendRequestWithGeneration(request rhiza.ExecuteRequest, generation, window int64) (rhiza.ExecuteRequest, error) {
+	if generation < 0 || window < 0 {
+		return rhiza.ExecuteRequest{}, errors.New("invalid revision upload generation")
+	}
+	if len(request.Statements) == 0 {
+		return rhiza.ExecuteRequest{}, errors.New("revision request has no head statement")
+	}
+	one := int64(1)
+	request.Statements = append([]rhiza.SQLStatement{{
+		SQL:                  `UPDATE galpi_upload_generation SET generation=generation WHERE id=1 AND generation>=? AND generation-?<=?`,
+		Args:                 []any{generation, generation, window},
+		ExpectedRowsAffected: &one,
+	}}, request.Statements...)
+	request.SQL = ""
+	request.Args = nil
+	return request, nil
+}
+
+func revisionGenerationRejected(result rhiza.ExecuteResponse) bool {
+	return result.Status == rhiza.MutationRejected && result.ErrorCode == rhiza.MutationErrorCodePreconditionFailed
+}
+
 func validatePendingRevision(pending pendingRevision) ([]byte, error) {
+	if _, err := revisionBodyObjectKey(pending.Record); err != nil {
+		return nil, errors.New("invalid pending revision request")
+	}
 	raw, err := json.Marshal(pending.Record)
 	if err != nil || len(pending.Revision) != 64 || revisionHash(raw) != pending.Revision {
 		return nil, errors.New("invalid pending revision request")
@@ -182,14 +320,82 @@ func validatePendingRevision(pending pendingRevision) ([]byte, error) {
 	} else {
 		expected = revisionAppendRequest(pending.Record, raw, pending.Revision)
 	}
+	if pending.LifecycleVersion == revisionLifecycleVersion || pending.LifecycleVersion == revisionGenerationJournalVersion || pending.LifecycleVersion == revisionEnrouteJournalVersion {
+		expected.RequestID = pending.Request.RequestID
+		expected, err = revisionAppendRequestWithLifecycle(&objectLifecycle{}, expected, pending.Record, pending.Revision)
+		if err != nil {
+			return nil, errors.New("invalid lifecycle pending revision request")
+		}
+		if pending.LifecycleVersion == revisionGenerationJournalVersion {
+			generation, ok := legacyRevisionBodyGeneration(pending.Record.BodyKey)
+			if !ok || generation != pending.UploadGeneration {
+				return nil, errors.New("invalid revision upload generation")
+			}
+			expected, err = revisionAppendRequestWithGeneration(expected, pending.UploadGeneration, 0)
+			if err != nil {
+				return nil, errors.New("invalid generation pending revision request")
+			}
+		}
+		if pending.LifecycleVersion == revisionEnrouteJournalVersion {
+			generation, ok := revisionBodyGeneration(pending.Record.BodyKey)
+			if !ok || generation != pending.UploadGeneration || !strings.Contains(pending.Record.BodyKey, "/"+revisionGenerationIdentity(pending.Record)+"/") {
+				return nil, errors.New("invalid enroute revision upload generation")
+			}
+			expected, err = revisionAppendRequestWithGeneration(expected, pending.UploadGeneration, revisionGenerationWindow)
+			if err != nil {
+				return nil, errors.New("invalid generation pending revision request")
+			}
+		}
+	} else if pending.LifecycleVersion != 0 {
+		return nil, errors.New("unknown pending revision lifecycle version")
+	}
 	if !strings.HasPrefix(pending.Request.RequestID, "revision-"+pending.Revision[:16]+"-") {
 		return nil, errors.New("invalid pending revision request ID")
 	}
 	expected.RequestID = pending.Request.RequestID
-	if !reflect.DeepEqual(pending.Request, expected) {
+	storedRequest, storedErr := json.Marshal(pending.Request)
+	expectedRequest, expectedErr := json.Marshal(expected)
+	if storedErr != nil || expectedErr != nil || !bytes.Equal(storedRequest, expectedRequest) {
 		return nil, errors.New("invalid pending revision request")
 	}
 	return raw, nil
+}
+
+func (s *revisionStore) confirmLifecycleReference(ctx context.Context, pending pendingRevision) error {
+	if pending.LifecycleVersion == 0 {
+		return nil
+	}
+	if s.lifecycle == nil {
+		return errors.New("revision lifecycle is unavailable")
+	}
+	record, err := s.lifecycle.get(ctx, pending.Record.BodyKey)
+	if err != nil || record.BodyHash != pending.Record.BodyHash || record.ReservationRequest != pending.Request.RequestID || record.State != objectReferenced || record.ReferenceRequest != pending.Request.RequestID {
+		return errors.New("revision lifecycle reference is not durable")
+	}
+	return nil
+}
+
+func (s *revisionStore) abandonLifecycle(ctx context.Context, pending pendingRevision) error {
+	if pending.LifecycleVersion == 0 {
+		return nil
+	}
+	if s.lifecycle == nil {
+		return errors.New("revision lifecycle is unavailable")
+	}
+	return s.lifecycle.RecoverAbandoned(ctx, pending.Record.BodyKey, pending.Record.BodyHash, pending.Request.RequestID, "revision-abandon-"+pending.Request.RequestID)
+}
+
+// The live owner calls this only after proving that its exact attempt did not
+// commit and fencing its lifecycle. Recovery never infers this from old state.
+func (s *revisionStore) retireUnreferencedRevision(ctx context.Context, pending pendingRevision) error {
+	if !strings.HasPrefix(pending.Record.BodyKey, "enroute/v2/") {
+		return nil
+	}
+	protector, ok := s.objects.(generationBodyProtector)
+	if !ok {
+		return errors.New("revision recovery protection is unavailable")
+	}
+	return protector.RetireUnreferencedBody(ctx, pending.Record.BodyKey)
 }
 
 func (s *revisionStore) markResolved(ctx context.Context, pending pendingRevision) error {
@@ -215,10 +421,10 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 	}
 	done := make(map[string]bool, len(resolved))
 	for _, key := range resolved {
-		if key == journalFenceKey {
+		if key == journalFenceKey || key == bodyKeyFenceKey {
 			data, err := s.objects.Get(ctx, "resolved/"+key)
-			if err != nil || !bytes.Equal(data, journalFenceData) {
-				return errors.New("invalid journal format fence")
+			if err != nil || !isDowngradeFence(key, data) {
+				return errors.New("invalid downgrade fence")
 			}
 			continue
 		}
@@ -251,8 +457,14 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			if err != nil || !bytes.Equal(data, completion) {
 				return errors.New("invalid durable resolved revision")
 			}
-			if err := compactResolvedJournal(ctx, s.index, s.objects, "pending", "resolved", key, data); err != nil {
-				return fmt.Errorf("compact resolved revision: %w", err)
+			raw, err := validatePendingRevision(item)
+			if err != nil {
+				return err
+			}
+			// A restored index can predate durable journal objects. Confirm the
+			// canonical index and body before compacting the matched pair.
+			if err := s.confirmAndMarkResolved(ctx, item, raw, rhiza.ResolveExecuteResult{}); err != nil {
+				return fmt.Errorf("confirm resolved revision: %w", err)
 			}
 			continue
 		}
@@ -300,8 +512,16 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			if err := s.index.CheckQuorum(ctx); err != nil {
 				continue
 			}
+			if strings.HasPrefix(item.Record.BodyKey, "enroute/v2/") {
+				if protector, ok := s.objects.(generationBodyProtector); ok {
+					if collected, err := protector.GenerationBodyCollected(ctx, item.Record.BodyKey); err == nil && collected {
+						_ = s.recoverItem(ctx, item)
+						continue
+					}
+				}
+			}
 			resolved, err := s.resolve(ctx, item.Request)
-			if err != nil || resolved.State != network.ResolveExecuteRetained || resolved.Durability != network.ResolveExecuteDurabilityConfirmed || resolved.Receipt == nil || resolved.Receipt.Status != rhiza.MutationCommitted {
+			if err != nil || !s.index.usableResolution(resolved) {
 				continue
 			}
 			raw, err := validatePendingRevision(item)
@@ -324,11 +544,33 @@ func (s *revisionStore) recoverItem(ctx context.Context, pending pendingRevision
 			return fmt.Errorf("quorum barrier before revision recovery: %w", err)
 		}
 	}
+	if strings.HasPrefix(pending.Record.BodyKey, "enroute/v2/") {
+		protector, ok := s.objects.(generationBodyProtector)
+		if !ok {
+			return errors.New("revision recovery protection is unavailable")
+		}
+		collected, err := protector.GenerationBodyCollected(ctx, pending.Record.BodyKey)
+		if err != nil {
+			return fmt.Errorf("read revision collection claim: %w", err)
+		}
+		if collected {
+			if err := s.abandonLifecycle(ctx, pending); err != nil {
+				return err
+			}
+			return s.markResolved(ctx, pending)
+		}
+	}
 	resolved, err := s.resolve(ctx, pending.Request)
 	if err != nil {
 		return fmt.Errorf("resolve pending revision: %w", err)
 	}
-	if resolved.State != network.ResolveExecuteRetained || resolved.Durability != network.ResolveExecuteDurabilityConfirmed || resolved.Receipt == nil || resolved.Receipt.Status != rhiza.MutationCommitted {
+	if !s.index.usableResolution(resolved) {
+		if (pending.LifecycleVersion == revisionGenerationJournalVersion || pending.LifecycleVersion == revisionEnrouteJournalVersion) && resolved.State == network.ResolveExecuteRetained && resolved.Receipt != nil && resolved.Receipt.Status == rhiza.MutationRejected && resolved.Receipt.ErrorCode == rhiza.MutationErrorCodePreconditionFailed && (resolved.Durability == network.ResolveExecuteDurabilityConfirmed || (s.index.durability == rhiza.ObjectStoreDurabilityAsync && resolved.Durability == network.ResolveExecuteDurabilityNotConfigured)) {
+			if err := s.abandonLifecycle(ctx, pending); err != nil {
+				return err
+			}
+			return s.markResolved(ctx, pending)
+		}
 		if resolved.State == network.ResolveExecuteUnknownOrExpired {
 			return s.recoverExpiredByState(ctx, pending, raw)
 		}
@@ -367,16 +609,27 @@ func firstStatementRowsAffected(resp rhiza.ExecuteResponse) int64 {
 	return resp.RowsAffected
 }
 
+func validRevisionHead(rows [][]any) bool {
+	if len(rows) != 1 || len(rows[0]) != 1 {
+		return false
+	}
+	id, ok := rows[0][0].(string)
+	return ok && len(id) == 64
+}
+
 func (s *revisionStore) confirmAndMarkResolved(ctx context.Context, pending pendingRevision, raw []byte, resolved rhiza.ResolveExecuteResult) error {
 	consistency := s.index.readConsistency()
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision, record FROM operable_revision_history WHERE workspace=? AND product=? AND document=? AND operation=?`, Args: []any{pending.Record.Workspace, pending.Record.Product, pending.Record.Document, pending.Record.Operation}, Consistency: consistency})
 	if err != nil {
 		return fmt.Errorf("verify pending revision receipt: %w", err)
 	}
-	if resolved.Receipt.RowsAffected == 0 && (len(rows.Rows) == 0 || (len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 && rows.Rows[0][0] != pending.Revision)) {
+	if len(rows.Rows) == 0 || (len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 && rows.Rows[0][0] != pending.Revision) {
 		head, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision FROM operable_revision_head WHERE workspace=? AND product=? AND document=?`, Args: []any{pending.Record.Workspace, pending.Record.Product, pending.Record.Document}, Consistency: consistency})
 		if err != nil || len(head.Rows) > 1 || (len(head.Rows) == 1 && (len(head.Rows[0]) != 1 || head.Rows[0][0] == pending.Revision)) {
 			return errors.New("revision durability is uncertain: no-op state mismatch")
+		}
+		if err := s.abandonLifecycle(ctx, pending); err != nil {
+			return fmt.Errorf("mark lifecycle no-op abandoned: %w", err)
 		}
 		if err := s.markResolved(ctx, pending); err != nil {
 			return fmt.Errorf("write resolved no-op: %w", err)
@@ -386,11 +639,19 @@ func (s *revisionStore) confirmAndMarkResolved(ctx context.Context, pending pend
 	if len(rows.Rows) != 1 || len(rows.Rows[0]) != 2 || rows.Rows[0][0] != pending.Revision || rows.Rows[0][1] != string(raw) {
 		return errors.New("revision durability is uncertain: canonical receipt mismatch")
 	}
+	if err := s.confirmLifecycleReference(ctx, pending); err != nil {
+		return err
+	}
+	// A different writer can advance the head after this revision commits.
 	head, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision FROM operable_revision_head WHERE workspace=? AND product=? AND document=?`, Args: []any{pending.Record.Workspace, pending.Record.Product, pending.Record.Document}, Consistency: consistency})
-	if err != nil || len(head.Rows) != 1 || len(head.Rows[0]) != 1 || head.Rows[0][0] != pending.Revision {
+	if err != nil || !validRevisionHead(head.Rows) {
 		return errors.New("revision durability is uncertain: canonical head mismatch")
 	}
-	body, err := s.objects.Get(ctx, pending.Record.BodyHash)
+	bodyKey, err := revisionBodyObjectKey(pending.Record)
+	if err != nil {
+		return errors.New("revision durability is uncertain: object key is invalid")
+	}
+	body, err := s.objects.Get(ctx, bodyKey)
 	if err != nil || revisionHash(body) != pending.Record.BodyHash {
 		return errors.New("revision durability is uncertain: object missing or invalid")
 	}
@@ -414,6 +675,9 @@ func (s *revisionStore) recoverExpiredByState(ctx context.Context, pending pendi
 	switch len(rows.Rows) {
 	case 0:
 		if len(head.Rows) == 0 || (len(head.Rows) == 1 && len(head.Rows[0]) == 1 && head.Rows[0][0] == pending.Record.Parent) {
+			if err := s.abandonLifecycle(ctx, pending); err != nil {
+				return fmt.Errorf("mark lifecycle expired no-op abandoned: %w", err)
+			}
 			if err := s.markResolved(ctx, pending); err != nil {
 				return fmt.Errorf("write resolved no-op: %w", err)
 			}
@@ -424,10 +688,17 @@ func (s *revisionStore) recoverExpiredByState(ctx context.Context, pending pendi
 		if len(rows.Rows[0]) != 2 || rows.Rows[0][0] != pending.Revision || rows.Rows[0][1] != string(raw) {
 			return errors.New("revision durability is uncertain: expired request record mismatch")
 		}
-		if len(head.Rows) != 1 || len(head.Rows[0]) != 1 || head.Rows[0][0] != pending.Revision {
-			return errors.New("revision durability is uncertain: expired request is not the current head")
+		if !validRevisionHead(head.Rows) {
+			return errors.New("revision durability is uncertain: expired request has no head")
 		}
-		body, err := s.objects.Get(ctx, pending.Record.BodyHash)
+		if err := s.confirmLifecycleReference(ctx, pending); err != nil {
+			return err
+		}
+		bodyKey, err := revisionBodyObjectKey(pending.Record)
+		if err != nil {
+			return errors.New("revision durability is uncertain: expired request object key is invalid")
+		}
+		body, err := s.objects.Get(ctx, bodyKey)
 		if err != nil || revisionHash(body) != pending.Record.BodyHash {
 			return errors.New("revision durability is uncertain: expired request object mismatch")
 		}
@@ -520,6 +791,12 @@ func (s *revisionStore) ready(ctx context.Context) error {
 		if err := s.objects.PutIfAbsent(ctx, "pending/"+revisionHash([]byte(s.pending.Request.RequestID)), data); err != nil {
 			return fmt.Errorf("%w: confirm durable pending revision: %v", s.uncertain, err)
 		}
+		if err := s.abandonLifecycle(ctx, *s.pending); err != nil {
+			return fmt.Errorf("%w: abandon unsubmitted revision: %v", s.uncertain, err)
+		}
+		if err := s.retireUnreferencedRevision(ctx, *s.pending); err != nil {
+			return fmt.Errorf("%w: retire unsubmitted revision: %v", s.uncertain, err)
+		}
 		if err := s.markResolved(ctx, *s.pending); err != nil {
 			return fmt.Errorf("%w: resolve unexecuted revision: %v", s.uncertain, err)
 		}
@@ -528,12 +805,25 @@ func (s *revisionStore) ready(ctx context.Context) error {
 		s.pendingBeforeExecute = false
 		return nil
 	}
+	if s.pendingKnownNoop {
+		if err := s.retireUnreferencedRevision(ctx, *s.pending); err != nil {
+			return fmt.Errorf("%w: retire known no-op revision: %v", s.uncertain, err)
+		}
+		if err := s.markResolved(ctx, *s.pending); err != nil {
+			return fmt.Errorf("%w: resolve known no-op revision: %v", s.uncertain, err)
+		}
+		s.uncertain = nil
+		s.pending = nil
+		s.pendingKnownNoop = false
+		return nil
+	}
 	durable, err := s.objects.Get(ctx, "pending/"+revisionHash([]byte(s.pending.Request.RequestID)))
 	if err != nil {
 		return fmt.Errorf("%w: durable pending revision is missing or mismatched: %v", s.uncertain, err)
 	}
 	var durablePending pendingRevision
-	if len(durable) > 64<<10 || json.Unmarshal(durable, &durablePending) != nil || !reflect.DeepEqual(durablePending, *s.pending) {
+	expectedPending, marshalErr := json.Marshal(s.pending)
+	if len(durable) > 64<<10 || marshalErr != nil || json.Unmarshal(durable, &durablePending) != nil || !bytes.Equal(durable, expectedPending) {
 		return fmt.Errorf("%w: durable pending revision is missing or mismatched", s.uncertain)
 	}
 	if err := s.recoverItem(ctx, *s.pending); err != nil {
@@ -595,6 +885,19 @@ func (s *revisionStore) CursorKey(ctx context.Context) ([]byte, error) {
 func (s *revisionStore) Append(ctx context.Context, record revision.RevisionRecord, body []byte) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		id, err := s.append(ctx, record, body)
+		if !errors.Is(err, errRevisionGenerationStale) {
+			return id, err
+		}
+	}
+}
+
+// append performs one immutable upload attempt while s.mu is held.
+func (s *revisionStore) append(ctx context.Context, record revision.RevisionRecord, body []byte) (string, error) {
 	if err := s.ready(ctx); err != nil {
 		return "", err
 	}
@@ -602,14 +905,38 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 		return "", errors.New("invalid revision input")
 	}
 	record.BodyHash = revisionHash(body)
+	if id, previous, previousBody, err := s.operation(ctx, record.Workspace, record.Product, record.Document, record.Operation); err == nil {
+		if previous.Parent == record.Parent && previous.Action == record.Action && previous.Actor == record.Actor && previous.BodyHash == record.BodyHash && bytes.Equal(previousBody, body) {
+			return id, nil
+		}
+		return "", errRevisionConflict
+	} else if !errors.Is(err, errRevisionNotFound) {
+		return "", err
+	}
+	if s.uploadGeneration == nil {
+		return "", errors.New("revision upload generation is unavailable")
+	}
+	generation, err := s.uploadGeneration.Generation(ctx)
+	if err != nil {
+		return "", err
+	}
+	bodyKey, err := newGeneratedRevisionBodyObjectKey(generation, record)
+	if err != nil {
+		return "", err
+	}
+	protector, protected := s.objects.(generationBodyProtector)
+	if protected {
+		bodyKey = strings.Replace(bodyKey, "enroute/v1/", "enroute/v2/", 1)
+	}
+	record.BodyKey = bodyKey
+	if err := ensureBodyKeyFence(ctx, s.index, s.objects); err != nil {
+		return "", err
+	}
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return "", err
 	}
 	id := revisionHash(raw)
-	if err := s.objects.PutIfAbsent(ctx, record.BodyHash, body); err != nil {
-		return "", fmt.Errorf("write revision object: %w", err)
-	}
 	var request rhiza.ExecuteRequest
 	var createdAtStr, attemptID, causationEventID string
 	if s.outbox != nil {
@@ -622,6 +949,24 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 	} else {
 		request = revisionAppendRequest(record, raw, id)
 	}
+	if s.lifecycle == nil {
+		return "", errors.New("revision lifecycle is unavailable")
+	}
+	request, err = revisionAppendRequestWithLifecycle(s.lifecycle, request, record, id)
+	if err != nil {
+		return "", err
+	}
+	request, err = revisionAppendRequestWithGeneration(request, generation, revisionGenerationWindow)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.lifecycle.Reserve(ctx, record.BodyKey, record.BodyHash, request.RequestID); err != nil {
+		return "", fmt.Errorf("reserve revision object: %w", err)
+	}
+	if err := s.objects.PutIfAbsent(ctx, record.BodyKey, body); err != nil {
+		_, _ = s.lifecycle.MarkAbandoned(ctx, record.BodyKey, "revision-abandon-"+request.RequestID)
+		return "", fmt.Errorf("write revision object: %w", err)
+	}
 	pending := pendingRevision{
 		NodeID:           s.nodeID,
 		Request:          request,
@@ -630,6 +975,8 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 		CreatedAt:        createdAtStr,
 		AttemptID:        attemptID,
 		CausationEventID: causationEventID,
+		LifecycleVersion: revisionEnrouteJournalVersion,
+		UploadGeneration: generation,
 	}
 	pendingData, err := json.Marshal(pending)
 	if err != nil {
@@ -641,17 +988,46 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 		if s.uncertain == nil {
 			s.pending = nil
 			s.pendingBeforeExecute = false
+			s.pendingKnownNoop = false
 		}
 	}()
 	if err := s.objects.PutIfAbsent(ctx, "pending/"+revisionHash([]byte(request.RequestID)), pendingData); err != nil {
 		s.uncertain = fmt.Errorf("write durable pending revision: %w", err)
 		return "", s.uncertain
 	}
+	if protected {
+		if err := protector.ProtectGenerationBody(ctx, record.BodyKey); err != nil {
+			s.uncertain = fmt.Errorf("protect revision object for recovery: %w", err)
+			if errors.Is(err, errGenerationBodyCollected) {
+				if readyErr := s.ready(ctx); readyErr != nil {
+					return "", readyErr
+				}
+				return "", errRevisionGenerationStale
+			}
+			return "", s.uncertain
+		}
+	}
 	s.pendingBeforeExecute = false
 	result, executeErr := s.execute(ctx, request)
 	if executeErr != nil {
 		s.uncertain = fmt.Errorf("revision durability is uncertain: %w", executeErr)
 		return "", s.uncertain
+	}
+	if revisionGenerationRejected(result) {
+		if err := s.abandonLifecycle(ctx, pending); err != nil {
+			s.uncertain = err
+			return "", err
+		}
+		s.pendingKnownNoop = true
+		if err := s.retireUnreferencedRevision(ctx, pending); err != nil {
+			s.uncertain = fmt.Errorf("retire rejected revision: %w", err)
+			return "", s.uncertain
+		}
+		if err := s.markResolved(ctx, pending); err != nil {
+			s.uncertain = fmt.Errorf("write resolved stale upload: %w", err)
+			return "", s.uncertain
+		}
+		return "", errRevisionGenerationStale
 	}
 	if result.Status != rhiza.MutationCommitted {
 		s.uncertain = fmt.Errorf("revision durability is uncertain: mutation status %q", result.Status)
@@ -665,10 +1041,14 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 	}
 	if len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 && rows.Rows[0][0] == id && rows.Rows[0][1] == string(raw) {
 		head, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision FROM operable_revision_head WHERE workspace=? AND product=? AND document=?`, Args: []any{record.Workspace, record.Product, record.Document}, Consistency: consistency})
-		bodyRead, bodyErr := s.objects.Get(ctx, record.BodyHash)
-		if err != nil || len(head.Rows) != 1 || len(head.Rows[0]) != 1 || head.Rows[0][0] != id || bodyErr != nil || revisionHash(bodyRead) != record.BodyHash {
+		bodyRead, bodyErr := s.objects.Get(ctx, record.BodyKey)
+		if err != nil || !validRevisionHead(head.Rows) || bodyErr != nil || revisionHash(bodyRead) != record.BodyHash {
 			s.uncertain = errors.New("revision durability is uncertain: acknowledged state mismatch")
 			return "", s.uncertain
+		}
+		if err := s.confirmLifecycleReference(ctx, pending); err != nil {
+			s.uncertain = err
+			return "", err
 		}
 		if err := s.markResolved(ctx, pending); err != nil {
 			s.uncertain = fmt.Errorf("write resolved revision: %w", err)
@@ -676,10 +1056,19 @@ func (s *revisionStore) Append(ctx context.Context, record revision.RevisionReco
 		}
 		return id, nil
 	}
-	if firstStatementRowsAffected(result) == 0 && (len(rows.Rows) == 0 || (len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 && rows.Rows[0][0] != id)) {
+	if len(rows.Rows) == 0 || (len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 && rows.Rows[0][0] != id) {
 		head, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision FROM operable_revision_head WHERE workspace=? AND product=? AND document=?`, Args: []any{record.Workspace, record.Product, record.Document}, Consistency: consistency})
 		if err != nil || len(head.Rows) > 1 || (len(head.Rows) == 1 && (len(head.Rows[0]) != 1 || head.Rows[0][0] == id)) {
 			s.uncertain = errors.New("revision durability is uncertain: acknowledged no-op state mismatch")
+			return "", s.uncertain
+		}
+		if err := s.abandonLifecycle(ctx, pending); err != nil {
+			s.uncertain = err
+			return "", err
+		}
+		s.pendingKnownNoop = true
+		if err := s.retireUnreferencedRevision(ctx, pending); err != nil {
+			s.uncertain = fmt.Errorf("retire no-op revision: %w", err)
 			return "", s.uncertain
 		}
 		if err := s.markResolved(ctx, pending); err != nil {
@@ -703,19 +1092,15 @@ func (s *revisionStore) Read(ctx context.Context, workspace, product, document, 
 }
 
 func (s *revisionStore) read(ctx context.Context, workspace, product, document, revisionID string) (revision.RevisionRecord, []byte, error) {
-	var record revision.RevisionRecord
-	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT record FROM operable_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, Args: []any{workspace, product, document, revisionID}, Consistency: s.index.readConsistency()})
+	record, err := s.readRecord(ctx, workspace, product, document, revisionID)
 	if err != nil {
-		return record, nil, fmt.Errorf("read revision index: %w", err)
+		return revision.RevisionRecord{}, nil, err
 	}
-	if len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 {
-		return record, nil, errRevisionNotFound
+	bodyKey, err := revisionBodyObjectKey(record)
+	if err != nil {
+		return revision.RevisionRecord{}, nil, err
 	}
-	raw, ok := rows.Rows[0][0].(string)
-	if !ok || revisionHash([]byte(raw)) != revisionID || json.Unmarshal([]byte(raw), &record) != nil || record.Workspace != workspace || record.Product != product || record.Document != document {
-		return revision.RevisionRecord{}, nil, errors.New("invalid revision record")
-	}
-	body, err := s.objects.Get(ctx, record.BodyHash)
+	body, err := s.objects.Get(ctx, bodyKey)
 	if err != nil {
 		return revision.RevisionRecord{}, nil, fmt.Errorf("read revision object: %w", err)
 	}
@@ -723,6 +1108,34 @@ func (s *revisionStore) read(ctx context.Context, workspace, product, document, 
 		return revision.RevisionRecord{}, nil, errors.New("invalid revision object digest")
 	}
 	return record, body, nil
+}
+
+func (s *revisionStore) metadata(ctx context.Context, workspace, product, document, revisionID string) (revision.RevisionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ready(ctx); err != nil {
+		return revision.RevisionRecord{}, err
+	}
+	return s.readRecord(ctx, workspace, product, document, revisionID)
+}
+
+func (s *revisionStore) readRecord(ctx context.Context, workspace, product, document, revisionID string) (revision.RevisionRecord, error) {
+	var record revision.RevisionRecord
+	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT record FROM operable_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, Args: []any{workspace, product, document, revisionID}, Consistency: s.index.readConsistency()})
+	if err != nil {
+		return record, fmt.Errorf("read revision index: %w", err)
+	}
+	if len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 {
+		return record, errRevisionNotFound
+	}
+	raw, ok := rows.Rows[0][0].(string)
+	if !ok || revisionHash([]byte(raw)) != revisionID || json.Unmarshal([]byte(raw), &record) != nil || record.Workspace != workspace || record.Product != product || record.Document != document {
+		return revision.RevisionRecord{}, errors.New("invalid revision record")
+	}
+	if _, err := revisionBodyObjectKey(record); err != nil {
+		return revision.RevisionRecord{}, errors.New("invalid revision record")
+	}
+	return record, nil
 }
 
 func (s *revisionStore) Head(ctx context.Context, workspace, product, document string) (string, error) {
@@ -781,6 +1194,10 @@ func (s *revisionStore) Operation(ctx context.Context, workspace, product, docum
 	if err := s.ready(ctx); err != nil {
 		return "", revision.RevisionRecord{}, nil, err
 	}
+	return s.operation(ctx, workspace, product, document, operation)
+}
+
+func (s *revisionStore) operation(ctx context.Context, workspace, product, document, operation string) (string, revision.RevisionRecord, []byte, error) {
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT revision FROM operable_revision_history WHERE workspace=? AND product=? AND document=? AND operation=?`, Args: []any{workspace, product, document, operation}, Consistency: s.index.readConsistency()})
 	if err != nil {
 		return "", revision.RevisionRecord{}, nil, fmt.Errorf("read revision operation: %w", err)

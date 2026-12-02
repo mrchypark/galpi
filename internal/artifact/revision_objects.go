@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"cloud.google.com/go/storage"
@@ -44,16 +45,13 @@ type azureRevisionObjects struct {
 
 func revisionObjectKey(prefix, key string) (string, error) {
 	kind := "revisions"
+	journal := false
 	if name, rest, ok := strings.Cut(key, "/"); ok && validRevisionJournalKind(name) {
 		kind, key = name, rest
+		journal = true
 	}
-	if len(key) != 64 {
+	if (journal && !validRevisionHash(key)) || (!journal && !validRevisionStoredKey(key)) {
 		return "", errors.New("invalid object key")
-	}
-	for _, c := range key {
-		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
-			return "", errors.New("invalid object key")
-		}
 	}
 	if prefix != "" {
 		for _, segment := range strings.Split(prefix, "/") {
@@ -64,6 +62,66 @@ func revisionObjectKey(prefix, key string) (string, error) {
 		prefix += "/"
 	}
 	return prefix + kind + "/" + key, nil
+}
+
+func validRevisionStoredKey(key string) bool {
+	if validRevisionHash(key) {
+		return true
+	}
+	if _, ok := revisionBodyGeneration(key); ok {
+		return true
+	}
+	generation, hash, ok := strings.Cut(strings.TrimPrefix(key, "body/"), "/")
+	if !strings.HasPrefix(key, "body/") || !ok || !validRevisionHash(hash) {
+		return false
+	}
+	if validRevisionHash(generation) { // v1 randomly generated keys.
+		return true
+	}
+	if generation == "" || strings.HasPrefix(generation, "0") {
+		return false
+	}
+	value, err := strconv.ParseInt(generation, 10, 64)
+	return err == nil && value > 0
+}
+
+// revisionBodyGeneration recognizes only the explicit Enroute namespace. It
+// never interprets a legacy body/<random>/<hash> key as a generation.
+func revisionBodyGeneration(key string) (int64, bool) {
+	rest, ok := strings.CutPrefix(key, "enroute/v1/")
+	if !ok {
+		rest, ok = strings.CutPrefix(key, "enroute/v2/")
+	}
+	if !ok {
+		return 0, false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 4 || parts[0] == "" || (len(parts[0]) > 1 && strings.HasPrefix(parts[0], "0")) || !validRevisionHash(parts[1]) || !validRevisionHash(parts[2]) || !validRevisionHash(parts[3]) {
+		return 0, false
+	}
+	generation, err := strconv.ParseInt(parts[0], 10, 64)
+	return generation, err == nil && generation >= 0
+}
+
+func validLegacyRevisionBodyKey(key string) bool {
+	middle, hash, ok := strings.Cut(strings.TrimPrefix(key, "body/"), "/")
+	return strings.HasPrefix(key, "body/") && ok && validRevisionHash(middle) && validRevisionHash(hash)
+}
+
+func validLifecycleRevisionBodyKey(key string) bool {
+	return (strings.HasPrefix(key, "body/") || strings.HasPrefix(key, "enroute/v1/") || strings.HasPrefix(key, "enroute/v2/")) && validRevisionStoredKey(key)
+}
+
+func validRevisionHash(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validRevisionJournalKind(kind string) bool {
@@ -88,16 +146,13 @@ func revisionListPrefix(prefix, kind string) (string, error) {
 
 func revisionListedKey(prefix, name string) (string, error) {
 	key, ok := strings.CutPrefix(name, prefix)
-	if !ok || len(key) != 64 {
+	if !ok || !validRevisionHash(key) {
 		return "", errors.New("invalid revision journal object")
-	}
-	for _, c := range key {
-		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
-			return "", errors.New("invalid revision journal object")
-		}
 	}
 	return key, nil
 }
+
+func revisionStoredKeyHash(key string) string { return key[len(key)-64:] }
 
 func (s *gcsRevisionObjects) List(ctx context.Context, kind string) ([]string, error) {
 	prefix, err := revisionListPrefix(s.prefix, kind)

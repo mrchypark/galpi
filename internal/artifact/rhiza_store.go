@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/pkg/network"
 )
 
 const (
@@ -44,16 +45,29 @@ type rhizaStore struct {
 	dir               string
 	nodeID            string
 	local             bool
+	durability        rhiza.ObjectStoreDurability
 	journalFenceMu    sync.Mutex
 	journalFenceReady bool
+	bodyKeyFenceReady bool
+}
+
+func (s *rhizaStore) usableResolution(result rhiza.ResolveExecuteResult) bool {
+	if result.State != network.ResolveExecuteRetained || result.Receipt == nil || result.Receipt.Status != rhiza.MutationCommitted {
+		return false
+	}
+	return result.Durability == network.ResolveExecuteDurabilityConfirmed ||
+		(s.durability == rhiza.ObjectStoreDurabilityAsync && result.Durability == network.ResolveExecuteDurabilityNotConfigured)
 }
 
 func (s *rhizaStore) readConsistency() string {
+	if !s.local {
+		return rhiza.ConsistencyLinearizable
+	}
 	return rhiza.ConsistencyLocal
 }
 
-// CheckQuorum verifies the local node is ready. The standalone runtime has no
-// cluster quorum.
+// CheckQuorum verifies readiness. Non-local stores use a linearizable read as
+// a quorum barrier. Local stores keep the standalone readiness check.
 func (s *rhizaStore) CheckQuorum(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return errors.New("rhiza store is not open")
@@ -63,7 +77,7 @@ func (s *rhizaStore) CheckQuorum(ctx context.Context) error {
 	}
 	_, err := s.db.Query(ctx, rhiza.QueryRequest{
 		SQL:         "SELECT 1",
-		Consistency: rhiza.ConsistencyLocal,
+		Consistency: s.readConsistency(),
 	})
 	return err
 }
@@ -99,6 +113,17 @@ func openRhizaStoreWithBackup(ctx context.Context, dir, backupDir string) (*rhiz
 }
 
 func openRhizaConfigured(ctx context.Context, config rhiza.Config) (*rhizaStore, error) {
+	return openRhizaConfiguredWithMigrations(ctx, config, true)
+}
+
+// openRhizaConfiguredWithoutMigrations opens a ready Rhiza store without
+// writing application metadata before the caller applies migrations and starts
+// journal recovery.
+func openRhizaConfiguredWithoutMigrations(ctx context.Context, config rhiza.Config) (*rhizaStore, error) {
+	return openRhizaConfiguredWithMigrations(ctx, config, false)
+}
+
+func openRhizaConfiguredWithMigrations(ctx context.Context, config rhiza.Config, migrate bool) (*rhizaStore, error) {
 	db, err := rhiza.Open(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("open rhiza: %w", err)
@@ -108,18 +133,21 @@ func openRhizaConfigured(ctx context.Context, config rhiza.Config) (*rhizaStore,
 		nodeID = rhizaNodeID
 	}
 	store := &rhizaStore{
-		db:     db,
-		dir:    config.DataDir,
-		nodeID: nodeID,
-		local:  config.Local,
+		db:         db,
+		dir:        config.DataDir,
+		nodeID:     nodeID,
+		local:      config.Local,
+		durability: config.ObjStoreDurability,
 	}
 	if err := store.waitReady(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
-	if err := store.migrate(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
+	if migrate {
+		if err := store.migrate(ctx); err != nil {
+			_ = store.Close()
+			return nil, err
+		}
 	}
 	return store, nil
 }
@@ -163,8 +191,11 @@ func applyRhizaObjectConfigFile(config *rhiza.Config, path string) error {
 // rhizaConfigFromEnv resolves the standalone service's single-node Rhiza configuration.
 func rhizaConfigFromEnv() (rhiza.Config, error) {
 	mode := strings.TrimSpace(os.Getenv(rhizaModeEnv))
+	if mode == "cluster" {
+		return rhizaHAConfigFromEnv()
+	}
 	if mode != "" && mode != "local" {
-		return rhiza.Config{}, fmt.Errorf("%s must be \"local\" for the standalone artifact service", rhizaModeEnv)
+		return rhiza.Config{}, fmt.Errorf("%s must be \"local\" or \"cluster\"", rhizaModeEnv)
 	}
 	for _, key := range []string{"RHIZA_CLUSTER_MEMBERS", "RHIZA_LEARNER", "RHIZA_PEER_TOKEN", "RHIZA_PEER_TOKENS"} {
 		if strings.TrimSpace(os.Getenv(key)) != "" {
@@ -194,8 +225,22 @@ func rhizaConfigFromEnv() (rhiza.Config, error) {
 	if strings.Trim(config.ObjStorePrefix, "/") == "" {
 		return rhiza.Config{}, errors.New("Rhiza archive requires a dedicated object prefix")
 	}
-	config.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+	config.ObjStoreDurability, err = artifactRhizaDurability()
+	if err != nil {
+		return rhiza.Config{}, err
+	}
 	return config, nil
+}
+
+func artifactRhizaDurability() (rhiza.ObjectStoreDurability, error) {
+	switch strings.TrimSpace(os.Getenv("RHIZA_OBJSTORE_DURABILITY")) {
+	case "", "async":
+		return rhiza.ObjectStoreDurabilityAsync, nil
+	case "before-ack":
+		return rhiza.ObjectStoreDurabilityBeforeAck, nil
+	default:
+		return "", errors.New("RHIZA_OBJSTORE_DURABILITY must be async or before-ack")
+	}
 }
 
 // rhizaConfigForPaths builds the shared Local configuration used by the app
@@ -368,7 +413,15 @@ func (s *rhizaStore) waitReady(ctx context.Context) error {
 	deadline := time.Now().Add(rhizaReadyTimeout)
 	for {
 		if s.db.Ready() {
-			return nil
+			if s.local {
+				return nil
+			}
+			probe, cancel := context.WithTimeout(ctx, time.Second)
+			err := s.CheckQuorum(probe)
+			cancel()
+			if err == nil {
+				return nil
+			}
 		}
 		if time.Now().After(deadline) {
 			return errors.New("rhiza did not become ready in time")

@@ -62,7 +62,7 @@ func TestJournalCompactionSurvivesDeleteFailures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if kind == "resolved" && len(keys) == 1 && keys[0] == journalFenceKey {
+				if kind == "resolved" && onlyDowngradeFenceKeys(keys) {
 					continue
 				}
 				if len(keys) != 0 {
@@ -215,16 +215,29 @@ func TestJournalFenceMakesLegacyReadersFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolved, err := objects.List(ctx, "resolved")
-	if err != nil || len(resolved) != 1 || resolved[0] != journalFenceKey {
+	if err != nil || len(resolved) != 2 || !onlyDowngradeFenceKeys(resolved) {
 		t.Fatalf("resolved=%v err=%v", resolved, err)
 	}
-	// A legacy reader requires a pending twin for every resolved key.
-	if _, err := objects.Get(ctx, "pending/"+resolved[0]); !errors.Is(err, errRevisionObjectNotFound) {
-		t.Fatalf("legacy reader would not fail closed: %v", err)
+	// v0.1.1 recognizes journalFenceKey, but it requires a pending twin for
+	// every other resolved key. The BodyKey fence must stop that startup.
+	if _, err := objects.Get(ctx, "pending/"+bodyKeyFenceKey); !errors.Is(err, errRevisionObjectNotFound) {
+		t.Fatalf("v0.1.1 reader would not fail closed: %v", err)
 	}
 	if _, err := newRevisionStore(ctx, db, objects); err != nil {
 		t.Fatalf("current reader rejected valid fence: %v", err)
 	}
+}
+
+func onlyDowngradeFenceKeys(keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	for _, key := range keys {
+		if key != journalFenceKey && key != bodyKeyFenceKey {
+			return false
+		}
+	}
+	return true
 }
 
 type journalFenceFault struct {
@@ -288,7 +301,7 @@ func TestJournalRecoveryAfterReceiptBeforeFence(t *testing.T) {
 				}
 			}
 			keys, err := o.List(ctx, "resolved")
-			if err != nil || len(keys) != 1 || keys[0] != journalFenceKey {
+			if err != nil || !onlyDowngradeFenceKeys(keys) {
 				t.Fatalf("resolved=%v err=%v", keys, err)
 			}
 		})
@@ -387,7 +400,7 @@ func TestJournalRecoveryDoesNotScanCompletedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if objects.lists != 2 || objects.gets != 1 {
+	if objects.lists != 2 || objects.gets != 2 {
 		t.Fatalf("startup scanned completed operations: lists=%d gets=%d", objects.lists, objects.gets)
 	}
 	if got, err := (artifactStore{index: idx}).head(ctx, "w", "c", "item"); err != nil || got != head {

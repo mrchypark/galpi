@@ -5,7 +5,73 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+
+	"github.com/mrchypark/rhiza"
 )
+
+type unavailableReadObjects struct {
+	*revisionTestObjects
+	unavailable bool
+}
+
+func TestArtifactWritesDoNotAccumulateUndeliverableEvents(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	index, err := newRevisionStore(ctx, db, &revisionTestObjects{objects: map[string][]byte{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := artifactStore{index: index}
+	first, err := store.append(ctx, "w", "c", "doc", "", "op1", "alice", []byte("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.append(ctx, "w", "c", "doc", first, "op2", "alice", []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.db.Query(ctx, rhiza.QueryRequest{SQL: "SELECT count(*) FROM operable_outbox", Consistency: db.readConsistency()})
+	if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 || rows.Rows[0][0] != int64(0) {
+		t.Fatalf("outbox count=%v err=%v", rows.Rows, err)
+	}
+}
+
+func (o *unavailableReadObjects) Get(ctx context.Context, key string) ([]byte, error) {
+	if o.unavailable {
+		return nil, errors.New("object storage unavailable")
+	}
+	return o.revisionTestObjects.Get(ctx, key)
+}
+
+func TestArtifactVersionsDoNotReadBodies(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objects := &unavailableReadObjects{revisionTestObjects: &revisionTestObjects{objects: map[string][]byte{}}}
+	index, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := artifactStore{index: index}
+	id, err := store.append(ctx, "w", "pages", "home", "", "op", "alice", []byte("body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects.unavailable = true
+	versions, _, err := store.versions(ctx, "w", "pages", "home", "", 10)
+	if err != nil || len(versions) != 1 || versions[0].ID != id {
+		t.Fatalf("metadata while object reads fail: versions=%v err=%v", versions, err)
+	}
+	if _, _, err := store.read(ctx, "w", "pages", "home", id); err == nil {
+		t.Fatal("body read succeeded while object storage was unavailable")
+	}
+}
 
 func TestArtifactVersionsAndIdempotency(t *testing.T) {
 	ctx := context.Background()
@@ -14,7 +80,8 @@ func TestArtifactVersionsAndIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	index, err := newRevisionStore(ctx, db, &revisionTestObjects{objects: map[string][]byte{}})
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	index, err := newRevisionStore(ctx, db, objects)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,6 +105,9 @@ func TestArtifactVersionsAndIdempotency(t *testing.T) {
 	_, err = store.append(ctx, "w", "pages", "home", first, "op3", "alice", []byte("stale"))
 	if !errors.Is(err, errRevisionConflict) {
 		t.Fatalf("stale head: %v", err)
+	}
+	if _, err := objects.Get(ctx, revisionHash([]byte("stale"))); !errors.Is(err, errRevisionObjectNotFound) {
+		t.Fatalf("stale write uploaded a body: %v", err)
 	}
 	head, err := store.head(ctx, "w", "pages", "home")
 	if err != nil || head != second {

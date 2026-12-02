@@ -133,7 +133,12 @@ docker --context "$docker_context" exec -d -e ARTIFACT_TEST_CLOUD_PROXY=1 -e ART
 sleep 1
 log="$logdir/cloud-contract-$runid-artifact-recovery.log"
 status=0
-docker --context "$docker_context" exec -e ARTIFACT_TEST_CLOUD_CONTRACT=1 -e ARTIFACT_TEST_S3_ENDPOINT=http://127.0.0.1:4566 -e ARTIFACT_TEST_GCS_ENDPOINT=http://127.0.0.1:4588 -e ARTIFACT_TEST_AZURE_ENDPOINT=http://127.0.0.1:4577 "$s3_id" /tmp/artifact-contract.test -test.run '^(TestArtifactRecoveryCloudContract|TestArtifactRecoveryPendingFaultsCloud|TestRevisionObjectsCloudContractExtra)$' -test.count=1 -test.v >"$log" 2>&1 || status=$?
+docker --context "$docker_context" exec -e ARTIFACT_TEST_CLOUD_CONTRACT=1 -e ARTIFACT_TEST_S3_ENDPOINT=http://127.0.0.1:4566 -e ARTIFACT_TEST_GCS_ENDPOINT=http://127.0.0.1:4588 -e ARTIFACT_TEST_AZURE_ENDPOINT=http://127.0.0.1:4577 "$s3_id" /tmp/artifact-contract.test -test.run '^(TestArtifactRecoveryCloudContract|TestArtifactAsyncArchiveGracefulRecovery|TestArtifactRecoveryPendingFaultsCloud|TestRevisionObjectsCloudContractExtra|TestRevisionBodyMetadataCloudContract|TestGenerationUnsubmittedCloudContract|TestSweepObservationStoreCloudContract|TestObjectLifecycleHAConcurrentFailover|TestArtifactRevisionHAQuorumIntegration)$' -test.count=1 -test.v >"$log" 2>&1 || status=$?
 cat "$log"
+[ "$status" -eq 0 ] || exit "$status"
+strict_log="$logdir/cloud-contract-$runid-ha-before-ack.log"
+status=0
+docker --context "$docker_context" exec -e ARTIFACT_TEST_CLOUD_CONTRACT=1 -e ARTIFACT_TEST_S3_ENDPOINT=http://127.0.0.1:4566 -e RHIZA_OBJSTORE_DURABILITY=before-ack "$s3_id" /tmp/artifact-contract.test -test.run '^TestArtifactRevisionHAQuorumIntegration$' -test.count=1 -test.v >"$strict_log" 2>&1 || status=$?
+cat "$strict_log"
 [ "$status" -eq 0 ] || exit "$status"
 exit "$status"

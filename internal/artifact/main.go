@@ -3,6 +3,8 @@ package artifact
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -37,20 +39,40 @@ func Run(ctx context.Context) error {
 
 // RunWithConfig starts the service with explicit durable storage settings.
 func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) error {
+	started := time.Now()
+	if cfg.ObjStoreDurability == "" {
+		cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityAsync
+	}
 	if err := validateArtifactRuntimeConfig(cfg, objectPrefix); err != nil {
 		return err
 	}
-	store, err := openRhizaConfigured(ctx, cfg)
+	store, err := openRhizaConfiguredWithoutMigrations(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	index, closer, err := newSharedRevisionStore(ctx, store, cfg, objectPrefix)
-	if err != nil {
+	var index *revisionStore
+	var releases *artifactReleaseStore
+	var closer io.Closer
+	var collector *generationScheduler
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), artifactShutdownTimeout)
+		if collector != nil {
+			if err := collector.Stop(shutdownCtx); err != nil {
+				log.Printf("stop automatic collection: %v", err)
+			}
+		}
+		cancel()
+		if closer != nil {
+			_ = closer.Close()
+		}
+	}()
+	if err := store.migrate(ctx); err != nil {
 		return err
 	}
-	if closer != nil {
-		defer closer.Close()
+	index, closer, err = newSharedRevisionStore(ctx, store, cfg, objectPrefix)
+	if err != nil {
+		return err
 	}
 	handler, releases, err := artifactServiceHandler(ctx, index, store)
 	if err != nil {
@@ -59,11 +81,25 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 	if err := artifactReady(ctx, store, index, releases); err != nil {
 		return err
 	}
+	gcInterval, configured := os.LookupEnv("ARTIFACT_GC_INTERVAL")
+	if !configured {
+		gcInterval = "1h"
+	}
+	gcConfig, gcEnabled, err := maintenanceGCConfig(gcInterval, os.Getenv("ARTIFACT_GC_LIMIT"))
+	if err != nil {
+		return err
+	}
+	if gcEnabled {
+		collector, err = startGenerationScheduler(ctx, index, gcConfig)
+		if err != nil {
+			return err
+		}
+	}
 	listen := strings.TrimSpace(os.Getenv("ARTIFACT_LISTEN"))
 	if listen == "" {
 		return errors.New("ARTIFACT_LISTEN is required")
 	}
-	server := &http.Server{Addr: listen, Handler: artifactRuntimeHandler(handler, store, index, releases)}
+	server := &http.Server{Addr: listen, Handler: artifactRuntimeHandlerWithMetrics(handler, store, index, releases, time.Since(started)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.ListenAndServe() }()
 	select {
@@ -89,10 +125,12 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 
 func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error {
 	if !cfg.Local {
-		return errors.New("artifact runtime requires one local Rhiza node")
+		if err := validateRhizaHAIdentity(cfg); err != nil {
+			return err
+		}
 	}
-	if cfg.ObjStoreDurability != rhiza.ObjectStoreDurabilityBeforeAck {
-		return errors.New("artifact runtime requires before-ack Rhiza archive durability")
+	if cfg.ObjStoreDurability != rhiza.ObjectStoreDurabilityBeforeAck && cfg.ObjStoreDurability != rhiza.ObjectStoreDurabilityAsync {
+		return errors.New("artifact runtime requires async or before-ack Rhiza archive durability")
 	}
 	if strings.TrimSpace(cfg.ObjStoreProvider) == "" || strings.TrimSpace(cfg.ObjStoreBucket) == "" || strings.Trim(cfg.ObjStorePrefix, "/") == "" {
 		return errors.New("artifact runtime requires an isolated Rhiza object archive")
@@ -111,7 +149,13 @@ func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error 
 }
 
 func artifactRuntimeHandler(next http.Handler, store *rhizaStore, index *revisionStore, releases *artifactReleaseStore) http.Handler {
+	return artifactRuntimeHandlerWithMetrics(next, store, index, releases, 0)
+}
+
+func artifactRuntimeHandlerWithMetrics(next http.Handler, store *rhizaStore, index *revisionStore, releases *artifactReleaseStore, startup time.Duration) http.Handler {
 	mux := http.NewServeMux()
+	metrics := &artifactMetrics{startup: startup, store: store}
+	mux.Handle("/metrics", metrics)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -134,13 +178,18 @@ func artifactRuntimeHandler(next http.Handler, store *rhizaStore, index *revisio
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.Handle("/", next)
+	mux.Handle("/", metrics.track(next))
 	return mux
 }
 
 func artifactReady(ctx context.Context, store *rhizaStore, index *revisionStore, releases *artifactReleaseStore) error {
 	if store == nil || store.db == nil || !store.db.Ready() {
 		return errors.New("Rhiza is not ready")
+	}
+	if !store.local {
+		if err := store.CheckQuorum(ctx); err != nil {
+			return fmt.Errorf("Rhiza quorum unavailable: %w", err)
+		}
 	}
 	if index == nil {
 		return errors.New("revision index is not open")

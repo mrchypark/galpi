@@ -29,6 +29,39 @@ func TestArtifactHTTPAllowsUnauthenticatedRemoteRequest(t *testing.T) {
 	}
 }
 
+func TestArtifactHTTPRejectsInvalidRevisionRead(t *testing.T) {
+	called := false
+	h := NewArtifactHTTPHandler(ArtifactHTTPCallbacks{
+		ReadArtifact: func(context.Context, string, string, string, string) (ArtifactBody, error) {
+			called = true
+			return ArtifactBody{}, nil
+		},
+	})
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/artifact/workspaces/alpha/collections/docs/artifacts/home/revisions/invalid", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || called {
+		t.Fatalf("status=%d called=%v body=%s", w.Code, called, w.Body.String())
+	}
+}
+
+func TestArtifactHTTPRejectsOversizedWrite(t *testing.T) {
+	called := false
+	h := NewArtifactHTTPHandler(ArtifactHTTPCallbacks{
+		WriteArtifact: func(context.Context, string, string, string, ArtifactWrite) (string, error) {
+			called = true
+			return "", nil
+		},
+	})
+	r := httptest.NewRequest(http.MethodPut, "/api/v1/artifact/workspaces/alpha/collections/docs/artifacts/home", strings.NewReader(strings.Repeat("a", artifactHTTPMaxBody+1)))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge || called {
+		t.Fatalf("status=%d called=%v", w.Code, called)
+	}
+}
+
 func TestArtifactHTTPRejectsInvalidReleaseReferences(t *testing.T) {
 	revision := strings.Repeat("a", 64)
 	for _, test := range []struct {

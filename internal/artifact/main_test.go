@@ -19,6 +19,7 @@ func TestRevisionRuntimeConfigUsesExactContentPrefix(t *testing.T) {
 	t.Setenv("ARTIFACT_RHIZA_DIR", t.TempDir())
 	t.Setenv(rhizaObjectConfigEnv, configPath)
 	t.Setenv("ARTIFACT_OBJECT_PREFIX", "artifact-content")
+	t.Setenv("RHIZA_OBJSTORE_DURABILITY", "")
 	config, prefix, err := revisionRuntimeConfig()
 	if err != nil {
 		t.Fatalf("runtime config: %v", err)
@@ -29,6 +30,19 @@ func TestRevisionRuntimeConfigUsesExactContentPrefix(t *testing.T) {
 	if config.ObjStorePrefix != "rhiza-archive" {
 		t.Fatalf("archive prefix = %q", config.ObjStorePrefix)
 	}
+	if config.ObjStoreDurability != rhiza.ObjectStoreDurabilityAsync {
+		t.Fatalf("default durability = %q", config.ObjStoreDurability)
+	}
+	t.Setenv("RHIZA_OBJSTORE_DURABILITY", "before-ack")
+	config, _, err = revisionRuntimeConfig()
+	if err != nil || config.ObjStoreDurability != rhiza.ObjectStoreDurabilityBeforeAck {
+		t.Fatalf("before-ack durability = %q: %v", config.ObjStoreDurability, err)
+	}
+	t.Setenv("RHIZA_OBJSTORE_DURABILITY", "invalid")
+	if _, _, err := revisionRuntimeConfig(); err == nil {
+		t.Fatal("accepted invalid durability")
+	}
+	t.Setenv("RHIZA_OBJSTORE_DURABILITY", "")
 	t.Setenv("ARTIFACT_OBJECT_PREFIX", "rhiza-archive/content")
 	if _, _, err := revisionRuntimeConfig(); err == nil {
 		t.Fatal("accepted content nested below the Rhiza archive prefix")

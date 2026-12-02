@@ -55,16 +55,29 @@ S3, GCS, and Azure storage implementations. Keep `ARTIFACT_OBJECT_PREFIX`
 separate from the Rhiza archive prefix. The prefix also contains recovery
 records. Do not remove those records independently.
 
-Run one local Rhiza node and one writer replica for an artifact namespace. Do
-not run concurrent writers during normal operation, recovery, or replacement.
-An unresolved mutation can keep the readiness check failing until Rhiza
-verifies it.
+Automatic cleanup and its recovery limits are described in
+[Automatic cleanup and recovery limits](docs/automatic-cleanup.md).
+
+`RHIZA_OBJSTORE_DURABILITY` defaults to `async`; set it to `before-ack` to wait
+for the Rhiza archive before acknowledging a write. With `async`, loss of the
+local Rhiza data before its archive catches up can lose acknowledged metadata
+and retry records. Use `before-ack` when those records must survive that loss.
+
+The default local mode requires one writer for an artifact namespace. Cluster
+mode uses three Rhiza voters and linearizable reads. Its failure and migration
+paths need further verification before production use. Do not run local and
+cluster deployments against the same archive or content prefix. An unresolved
+mutation can keep readiness failing until Rhiza verifies it.
 
 The Helm chart is in `deploy/charts/galpi`. It is disabled by default and uses
 one replica with a `Recreate` deployment strategy. Set `enabled`, an image
 repository and tag, an object-config Secret, and a non-overlapping object
 prefix before deployment. A ConfigMap can be used when the configuration has
 no credentials. The chart exposes `/healthz` and `/readyz` probes.
+`GET /metrics` exposes request and error counts, request and startup duration,
+and journal receipt and pending outbox counts in Prometheus text format. Probe
+and metrics requests are excluded. `galpi_metadata_stats_up` reports whether
+the metadata counts were read successfully.
 
 ## Build and test
 
@@ -104,7 +117,7 @@ git push origin v0.1.0
 Pull the release image with:
 
 ```sh
-docker pull ghcr.io/mrchypark/galpi:v0.1.0
+docker pull ghcr.io/mrchypark/galpi:v0.2.0
 ```
 
 Configure package visibility in GitHub Packages. The release workflow does not
