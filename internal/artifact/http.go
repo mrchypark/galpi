@@ -84,12 +84,13 @@ func newArtifactHTTPHandlerWithLimit(callbacks ArtifactHTTPCallbacks, bodyLimit 
 	if bodyLimit < 1 || bodyLimit > artifactHTTPMaxConfiguredBody {
 		bodyLimit = artifactHTTPMaxBody
 	}
-	return artifactHTTPHandler{callbacks: callbacks, bodyLimit: bodyLimit}
+	return artifactHTTPHandler{callbacks: callbacks, bodyLimit: bodyLimit, readBodyLimit: artifactHTTPMaxConfiguredBody}
 }
 
 type artifactHTTPHandler struct {
-	callbacks ArtifactHTTPCallbacks
-	bodyLimit int64
+	callbacks     ArtifactHTTPCallbacks
+	bodyLimit     int64
+	readBodyLimit int64
 }
 
 func (h artifactHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -229,11 +230,11 @@ func (h artifactHTTPHandler) read(w http.ResponseWriter, r *http.Request, ws, co
 	if !artifactHTTPResult(w, e) {
 		return
 	}
-	if !artifactHTTPBody(out, ws, col, name, "", h.bodyLimit) || out.Revision != id {
+	if !artifactHTTPBody(out, ws, col, name, "", h.readBodyLimit) || out.Revision != id {
 		http.Error(w, "invalid artifact result", 502)
 		return
 	}
-	h.json(w, out)
+	h.readJSON(w, out)
 }
 func (h artifactHTTPHandler) operation(w http.ResponseWriter, r *http.Request, ws, col, name string) {
 	if h.callbacks.OperationArtifact == nil {
@@ -252,11 +253,11 @@ func (h artifactHTTPHandler) operation(w http.ResponseWriter, r *http.Request, w
 	if !artifactHTTPResult(w, e) {
 		return
 	}
-	if !artifactHTTPBody(out, ws, col, name, operation, h.bodyLimit) {
+	if !artifactHTTPBody(out, ws, col, name, operation, h.readBodyLimit) {
 		http.Error(w, "invalid artifact result", http.StatusBadGateway)
 		return
 	}
-	h.json(w, out)
+	h.readJSON(w, out)
 }
 func (h artifactHTTPHandler) head(w http.ResponseWriter, r *http.Request, ws, col, name string) {
 	if h.callbacks.ArtifactHead == nil {
@@ -583,6 +584,10 @@ func artifactHTTPCursor(next, cur string) bool {
 }
 func (h artifactHTTPHandler) json(w http.ResponseWriter, x any) {
 	h.writeJSON(w, x, artifactHTTPArtifactResponseLimit(h.bodyLimit))
+}
+
+func (h artifactHTTPHandler) readJSON(w http.ResponseWriter, x any) {
+	h.writeJSON(w, x, artifactHTTPArtifactResponseLimit(h.readBodyLimit))
 }
 
 func (h artifactHTTPHandler) releaseJSON(w http.ResponseWriter, x any) {

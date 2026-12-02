@@ -3,6 +3,8 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,5 +63,41 @@ func TestRevisionStoreUsesConfiguredBodyLimit(t *testing.T) {
 	record.Document, record.Operation = "e", "too-large"
 	if _, err := store.Append(ctx, record, bytes.Repeat([]byte("x"), 4<<20+1)); err == nil {
 		t.Fatal("accepted body above configured limit")
+	}
+}
+
+func TestRevisionReadsSurviveWriteLimitReduction(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	index, err := newRevisionStore(ctx, db, &revisionTestObjects{objects: map[string][]byte{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	index.bodyLimit = 8
+	record := revision.RevisionRecord{Workspace: "w", Product: "artifact:c", Document: "d", Operation: "write:1", Action: "save", Actor: "writer"}
+	body := []byte("12345")
+	id, err := index.Append(ctx, record, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index.bodyLimit = 4
+	if _, err := index.Append(ctx, revision.RevisionRecord{Workspace: "w", Product: "artifact:c", Document: "e", Operation: "write:2", Action: "save", Actor: "writer"}, body); err == nil {
+		t.Fatal("write above reduced limit succeeded")
+	}
+	h, _, err := artifactServiceHandler(ctx, index, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/artifact/workspaces/w/collections/c/artifacts/d"
+	for _, path := range []string{"/revisions/" + id, "?operation=write%3A1"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, base+path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("read %s: status=%d body=%s", path, w.Code, w.Body.String())
+		}
 	}
 }
