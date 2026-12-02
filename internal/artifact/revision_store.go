@@ -267,12 +267,15 @@ func revisionAppendRequestWithLifecycle(lifecycle *objectLifecycle, request rhiz
 	if len(statements) == 0 {
 		return rhiza.ExecuteRequest{}, errors.New("revision request has no head statement")
 	}
+	head := statements[0]
+	head.SQL = strings.Replace(head.SQL,
+		"WHERE ?='' OR EXISTS (SELECT 1 FROM operable_revision_head WHERE workspace=? AND product=? AND document=?)",
+		"WHERE (?='' OR EXISTS (SELECT 1 FROM operable_revision_head WHERE workspace=? AND product=? AND document=?))", 1)
 	needle := "\n\t\tON CONFLICT"
-	position := strings.Index(statements[0].SQL, needle)
+	position := strings.Index(head.SQL, needle)
 	if position < 0 {
 		return rhiza.ExecuteRequest{}, errors.New("revision request has no guardable head statement")
 	}
-	head := statements[0]
 	head.SQL = head.SQL[:position] + " AND " + guard + head.SQL[position:]
 	head.Args = append(append([]any(nil), head.Args...), guardArgs...)
 	statements = append([]rhiza.SQLStatement{head, marker}, statements[1:]...)
@@ -817,8 +820,16 @@ func (s *revisionStore) ready(ctx context.Context) error {
 		s.pendingKnownNoop = false
 		return nil
 	}
-	durable, err := s.objects.Get(ctx, "pending/"+revisionHash([]byte(s.pending.Request.RequestID)))
+	key := revisionHash([]byte(s.pending.Request.RequestID))
+	durable, err := s.objects.Get(ctx, "pending/"+key)
 	if err != nil {
+		expected, marshalErr := json.Marshal(s.pending)
+		digest, found, receiptErr := journalReceipt(ctx, s.index, "pending", key)
+		if marshalErr == nil && receiptErr == nil && found && digest == revisionHash(expected) {
+			s.uncertain = nil
+			s.pending = nil
+			return nil
+		}
 		return fmt.Errorf("%w: durable pending revision is missing or mismatched: %v", s.uncertain, err)
 	}
 	var durablePending pendingRevision

@@ -515,8 +515,32 @@ func (s *artifactReleaseStore) ready(ctx context.Context) error {
 		}
 		return nil
 	}
-	data, err := s.objects.Get(ctx, artifactReleasePendingKind+"/"+revisionHash([]byte(s.pending.Request.RequestID)))
-	if err != nil || len(data) > 64<<10 {
+	key := revisionHash([]byte(s.pending.Request.RequestID))
+	data, err := s.objects.Get(ctx, artifactReleasePendingKind+"/"+key)
+	if err != nil {
+		if !errors.Is(err, errRevisionObjectNotFound) {
+			return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
+		}
+		expected, marshalErr := json.Marshal(s.pending)
+		digest, found, receiptErr := journalReceipt(ctx, s.index, artifactReleasePendingKind, key)
+		if marshalErr != nil || receiptErr != nil || !found || digest != revisionHash(expected) {
+			return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
+		}
+		if err := s.confirmAndMarkResolved(ctx, *s.pending, rhiza.ExecuteResponse{Status: rhiza.MutationCommitted}); err != nil {
+			if errors.Is(err, errRevisionConflict) {
+				s.uncertain = nil
+				s.pending = nil
+				s.pendingExecutionStarted = false
+				return err
+			}
+			return fmt.Errorf("%w: %v", s.uncertain, err)
+		}
+		s.uncertain = nil
+		s.pending = nil
+		s.pendingExecutionStarted = false
+		return nil
+	}
+	if len(data) > 64<<10 {
 		return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
 	}
 	var durable pendingArtifactRelease
