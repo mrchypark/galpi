@@ -97,11 +97,11 @@ metadata="$logdir/cloud-contract-$runid-metadata.log"
       exit 1
     fi
     rhiza_assert_no_published_ports "$bindings" "$publish_all" || exit 1
-    if ! actual_ports=$(docker --context "$docker_context" inspect --format '{{json .NetworkSettings.Ports}}' "$container"); then
+    if ! actual_ports=$(docker --context "$docker_context" inspect --format '{{range $port, $bindings := .NetworkSettings.Ports}}{{range $bindings}}{{printf "%s=%s:%s\n" $port .HostIp .HostPort}}{{end}}{{end}}' "$container"); then
       printf 'inspect actual ports for %s\n' "$container" >&2
       exit 1
     fi
-    rhiza_assert_no_published_ports "$actual_ports" "$publish_all" || exit 1
+    rhiza_assert_no_actual_published_ports "$actual_ports" || exit 1
   done
 } >"$metadata"
 cat "$metadata"

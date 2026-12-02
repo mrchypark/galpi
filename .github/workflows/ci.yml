@@ -109,4 +109,6 @@ jobs:
         env:
           GOTOOLCHAIN: local
           GOFLAGS: -mod=readonly
-        run: ./scripts/rhiza-cloud-contract.sh
+        run: |
+          sh ./scripts/rhiza-cloud-contract-lib-test.sh
+          ./scripts/rhiza-cloud-contract.sh
