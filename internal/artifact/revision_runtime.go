@@ -61,11 +61,10 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 	if err != nil {
 		return nil, nil, err
 	}
-	readLimit := limit
-	if readLimit < revisionObjectLimit {
-		readLimit = revisionObjectLimit
-	}
-	objects, closer, err := newRevisionObjectsWithLimit(ctx, cfg, contentPrefix, readLimit)
+	// The configured limit fences new writes only. Existing immutable bodies
+	// remain readable through the documented storage hard maximum after a
+	// rollout lowers that write limit.
+	objects, closer, err := newRevisionObjectsWithLimit(ctx, cfg, contentPrefix, maxConfiguredBodyBytes)
 	if err != nil {
 		return nil, nil, err
 	}

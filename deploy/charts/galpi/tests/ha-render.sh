@@ -26,15 +26,15 @@ grep -F 'kind: PodDisruptionBudget' "$rendered"
 grep -A12 'kind: PodDisruptionBudget' "$rendered" | grep -F 'minAvailable: 2'
 grep -A1 'name: ARTIFACT_REVISION_MAX_BYTES' "$rendered" | grep -F '"3145728"'
 grep -A1 'name: ARTIFACT_BLOB_MAX_BYTES' "$rendered" | grep -F '"268435456"'
-grep -F 'sizeLimit: "1Gi"' "$rendered"
+grep -F 'sizeLimit: "2Gi"' "$rendered"
 
 render --set rhiza.cluster.topologySpread.whenUnsatisfiable=ScheduleAnyway \
   --set artifact.revisionMaxBytes=4194304 --set artifact.blobMaxBytes=536870912 \
-  --set artifact.tempStorageSize=2Gi
+  --set artifact.tempStorageSize=3Gi
 grep -F 'whenUnsatisfiable: ScheduleAnyway' "$rendered"
 grep -A1 'name: ARTIFACT_REVISION_MAX_BYTES' "$rendered" | grep -F '"4194304"'
 grep -A1 'name: ARTIFACT_BLOB_MAX_BYTES' "$rendered" | grep -F '"536870912"'
-grep -F 'sizeLimit: "2Gi"' "$rendered"
+grep -F 'sizeLimit: "3Gi"' "$rendered"
 if grep -F 'requiredDuringSchedulingIgnoredDuringExecution:' "$rendered"; then
   echo 'single-node development mode must not render required pod anti-affinity' >&2
   exit 1

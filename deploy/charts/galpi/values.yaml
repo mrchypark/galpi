@@ -8,7 +8,7 @@ image:
 
 artifact:
   port: 8101
-  tempStorageSize: 1Gi
+  tempStorageSize: 2Gi
   revisionMaxBytes: 3145728
   blobMaxBytes: 268435456
   durability: async

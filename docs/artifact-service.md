@@ -45,12 +45,13 @@ Set `ARTIFACT_REVISION_MAX_BYTES` and `ARTIFACT_BLOB_MAX_BYTES` to configure
 the maximum decoded revision and uploaded blob sizes in bytes. Defaults are
 3 MiB and 256 MiB. Each accepts an integer from 1 to 1 GiB. Lowering the blob
 upload limit does not prevent reads of blobs already stored within the 1 GiB
-maximum. Revision reads remain subject to the configured revision limit.
+maximum. Lowering the revision upload limit also preserves reads of previously
+stored revisions up to the 1 GiB maximum.
 
 Blob transfers stage data on local temporary storage. The service allows two
 concurrent transfers and verifies a whole blob before serving it, even for a
 range request. Reserve at least twice the maximum existing blob size for the
-temporary directory. The Helm chart defaults to 1 GiB and exposes
+temporary directory. The Helm chart defaults to 2 GiB and exposes
 `artifact.tempStorageSize`; increase it when needed. Uploads have a 30-minute
 read deadline.
 

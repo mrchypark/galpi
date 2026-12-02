@@ -22,7 +22,7 @@ artifact service a distinct `artifact.objectPrefix`. For an object-store endpoin
 artifact container uses this trust bundle. In local mode the Rhiza directory
 is an `emptyDir`, so object storage must contain all durable Rhiza state.
 
-`artifact.tempStorageSize` defaults to `1Gi`. Blob transfers use temporary
+`artifact.tempStorageSize` defaults to `2Gi`. Blob transfers use temporary
 disk space, including for integrity verification. Size this volume for the
 configured maximum transfer size and available node storage.
 `artifact.revisionMaxBytes` and `artifact.blobMaxBytes` set the respective
