@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,32 @@ import (
 
 var journalFenceKey = revisionHash([]byte("galpi-journal-receipt-format-v1-downgrade-fence"))
 var journalFenceData = []byte("galpi-journal-receipt-format-v1")
+var bodyKeyFenceKey = revisionHash([]byte("galpi-revision-body-key-format-v1-downgrade-fence"))
+var bodyKeyFenceData = []byte("galpi-revision-body-key-format-v1")
+
+func isDowngradeFence(key string, data []byte) bool {
+	return (key == journalFenceKey && bytes.Equal(data, journalFenceData)) ||
+		(key == bodyKeyFenceKey && bytes.Equal(data, bodyKeyFenceData))
+}
+
+// ensureBodyKeyFence writes a record that v0.1.1 does not recognize.
+// It must finish before a generated body key can commit.
+func ensureBodyKeyFence(ctx context.Context, index *rhizaStore, objects revisionObjects) error {
+	index.journalFenceMu.Lock()
+	defer index.journalFenceMu.Unlock()
+	if index.bodyKeyFenceReady {
+		return nil
+	}
+	if err := objects.PutIfAbsent(ctx, "resolved/"+bodyKeyFenceKey, bodyKeyFenceData); err != nil {
+		return fmt.Errorf("write body key format fence: %w", err)
+	}
+	data, err := objects.Get(ctx, "resolved/"+bodyKeyFenceKey)
+	if err != nil || !bytes.Equal(data, bodyKeyFenceData) {
+		return errors.New("invalid body key format fence")
+	}
+	index.bodyKeyFenceReady = true
+	return nil
+}
 
 // Old binaries require pending and resolved journal objects to remain paired.
 // Refuse their startup after compacting so they cannot ignore receipt history.
@@ -28,7 +55,7 @@ func ensureJournalFence(ctx context.Context, index *rhizaStore, objects revision
 }
 
 // The compact receipt preserves request identity after remote journal objects
-// are removed. Its Rhiza mutation uses the same before-ack durability as data.
+// are removed. Its Rhiza mutation uses the configured archive durability.
 func ensureJournalReceipts(ctx context.Context, index *rhizaStore) error {
 	result, err := index.db.Execute(ctx, rhiza.ExecuteRequest{
 		RequestID: rhizaRequestID("journal-receipt-schema", "v1"),

@@ -21,6 +21,9 @@ The API root is `/api/v1/artifact/workspaces/{workspace}/collections/{collection
 - `PUT /artifacts/{name}` writes JSON with `parent`, `operation`, and
   base64-encoded `body`. Use an empty `parent` for the first revision and the
   current head thereafter. Reuse an `operation` only for the same retry.
+  The complete JSON request is limited to 1 MiB. Because `body` is base64,
+  the maximum body is less than 768 KiB and depends on the other fields. Larger
+  requests receive HTTP 413.
 - `GET /artifacts`, `/artifacts/{name}/head`, `/artifacts/{name}/versions`, and
   `/artifacts/{name}/revisions/{revision}` list or read artifacts and revisions.
 - `POST /releases` creates a release with an `id` and `references`. Each
@@ -43,13 +46,19 @@ The object configuration defines the Rhiza archive. The artifact prefix holds
 artifact bodies plus durable pending and resolved records. It must not overlap
 the Rhiza archive prefix.
 
-Rhiza uses before-ack object-store durability. The artifact prefix also holds
+Rhiza archive durability defaults to `async`. Set `RHIZA_OBJSTORE_DURABILITY`
+to `before-ack` to wait for the archive before acknowledging mutations. In
+`async` mode, losing the Rhiza local data before archive synchronization may
+lose acknowledged metadata and retry records. Indefinite retry guarantees apply
+only to state that survives that loss. The artifact prefix also holds
 pending and resolved records for recovery. An unresolved mutation can prevent
 readiness until Rhiza verifies it. Do not remove these records independently.
 
-The service supports one local Rhiza node and one writer replica. Do not run
-concurrent writers against the same artifact namespace. Keep this constraint
-during recovery and replacement.
+Local mode supports one Rhiza node and one writer. Cluster mode uses three
+Rhiza voters and linearizable reads. It has an isolated S3 emulator quorum
+test; cross-node crash recovery and migration from Local mode are not yet
+verified. Do not point Local and cluster deployments at the same archive or
+content prefix. A local-to-cluster data migration is not yet implemented.
 
 Completed journal intents are reduced to durable request digests in Rhiza after
 their outcomes are confirmed. Pending and resolved object pairs are then removed;
@@ -58,6 +67,10 @@ idempotency, so they grow with the number of completed requests. The first
 startup after an upgrade scans existing legacy journals once; a large backlog
 can make this startup slow. If using the Helm chart, set its startup probe
 window to accommodate the migration.
+
+Request IDs and the records needed to prove their outcomes have no expiry.
+Do not prune them by age or during backup, migration, or garbage collection.
+Monitor `galpi_journal_receipts` and provision storage for continued growth.
 
 After journal compaction starts, Galpi v0.1.0 cannot safely reopen the same
 storage. A format fence makes the older binary fail at startup rather than ignore
@@ -79,6 +92,11 @@ It verifies historical bodies, release manifests, active generation, rollback
 history, idempotent retries, and new writes after recovery. It also simulates a
 lost activation response after the write commits.
 
+The same script starts three embedded Rhiza voters against isolated Floci S3.
+It checks concurrent writes and retries, cross-node release rollback, a
+one-voter failure, loss of quorum, and recovery after a voter restarts. The
+normal `go test ./...` run skips this test without the isolated endpoint.
+
 The cloud recovery test closes the stores before simulating local data loss. It
 does not establish recovery from a process killed during a write or from a real
 cloud service outage.
@@ -95,3 +113,52 @@ the downgrade fence against the old implementation.
 The archive, artifact bodies, and pending/resolved journals must all remain
 available for recovery. Maintain the single-writer requirement
 while recovering or replacing an instance.
+
+## Backup and restore
+
+Rhiza continuously archives its own metadata when object storage is configured.
+In Local mode Rhiza can restore a missing data directory from its configured
+archive. HA recovery follows Rhiza's quorum and disaster-recovery procedures;
+an archive by itself does not authorize a replacement quorum. With `async`,
+acknowledged changes not yet archived can be lost. `before-ack` is available
+when remote durability is required before acknowledging writes.
+
+Artifact bodies are stored separately. The new generation collector writes a
+protection record before a body can be committed to Rhiza. The writer
+and collector compete to create the same record: a collection claim prevents a
+delayed writer from publishing that body. Keep the entire artifact prefix,
+including these records, with every retained recovery point. Never delete the
+records independently. The collector retains legacy bodies and protected bodies.
+The original writer can retire protection when it proves that it never submitted
+the Rhiza request, or when it receives a definitive rejection or verifies a
+no-op and fences the lifecycle. Uncertain outcomes remain protected. It
+collects eligible new-format bodies after their upload generation expires and
+their observation has aged for at least six hours.
+Whole-generation disaster recovery must fence the old writers and resolve their
+in-flight requests before restoring Rhiza, as required by Rhiza's recovery
+procedure. A timeout alone does not prove a request can no longer arrive.
+This conservative rule supports both archive durability modes; it does not
+reclaim every abandoned upload. Record the Galpi image digest, deployment
+values, object-store configuration, and recoverable credentials in a protected
+secret store.
+
+For an additional offline copy to independent storage, stop client writes and wait for all Galpi
+processes to stop. Copy both the Rhiza archive prefix and the entire artifact
+prefix, including pending and resolved journals. Record the keys, sizes, and
+checksums. Read the copy back and compare it with the stopped source before
+resuming writes. Do not copy one prefix while another process can mutate it.
+
+Restore both prefixes from the same backup into isolated storage. In local
+mode, start the same Galpi version with the restored configuration and a new
+local data directory. Check historical bodies, release manifests, active
+generation, rollback history, idempotent retries, and a new write before using
+the restore. For cluster mode, preserve each voter's identity and follow
+Rhiza's quorum recovery procedure; an object archive alone does not replace a
+lost quorum or permit starting an old voter with a new empty directory.
+
+Rhiza Local archives use a different format from the sealed HA archives
+accepted by Rhiza's generation-fork API. Do not pass a Local archive to that
+API or relabel it as an HA archive.
+
+The chart does not schedule that additional offline copy. Monitor Rhiza archive
+health and periodically verify recovery with the matching artifact bodies.

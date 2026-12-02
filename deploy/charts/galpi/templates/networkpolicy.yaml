@@ -1,0 +1,37 @@
+{{- $networkPolicy := .Values.networkPolicy | default dict }}
+{{- if and .Values.enabled $networkPolicy.enabled }}
+{{- $rhiza := .Values.rhiza | default dict }}
+{{- $rhizaCluster := $rhiza.cluster | default dict }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "artifact.fullname" . }}
+  labels:
+    {{- include "artifact.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "artifact.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  {{- if or $rhizaCluster.enabled $networkPolicy.allowedSources }}
+  ingress:
+    {{- if $rhizaCluster.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "artifact.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - protocol: UDP
+          port: {{ $rhizaCluster.peerPort }}
+    {{- end }}
+    {{- with $networkPolicy.allowedSources }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.artifact.port }}
+    {{- end }}
+  {{- end }}
+{{- end }}

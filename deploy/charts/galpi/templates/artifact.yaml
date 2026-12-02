@@ -4,6 +4,28 @@
 {{- if not (ne (empty $objectConfigMap) (empty $objectSecret)) }}
 {{- fail "exactly one of artifact.objectConfigMap or artifact.objectSecret must be nonempty when enabled" }}
 {{- end }}
+{{- $rhiza := .Values.rhiza | default dict }}
+{{- $rhizaCluster := $rhiza.cluster | default dict }}
+{{- if $rhizaCluster.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "artifact.peerServiceName" . }}
+  labels:
+    {{- include "artifact.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: {{ include "artifact.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: peer
+      port: {{ $rhizaCluster.peerPort }}
+      targetPort: peer
+      protocol: UDP
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -21,6 +43,211 @@ spec:
       targetPort: http
       protocol: TCP
 ---
+{{- if $rhizaCluster.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "artifact.fullname" . }}
+  labels:
+    {{- include "artifact.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "artifact.peerServiceName" . }}
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "artifact.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        {{- include "artifact.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ $rhizaCluster.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "artifact.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: artifact
+          {{- if .Values.image.digest }}
+          image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+          {{- else }}
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
+          {{- end }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ARTIFACT_LISTEN
+              value: {{ printf "0.0.0.0:%d" (int .Values.artifact.port) | quote }}
+            - name: ARTIFACT_RHIZA_DIR
+              value: {{ .Values.artifact.rhizaDir | quote }}
+            - name: ARTIFACT_RHIZA_OBJECT_CONFIG
+              value: /etc/artifact/rhiza/object-store.json
+            - name: ARTIFACT_OBJECT_PREFIX
+              value: {{ .Values.artifact.objectPrefix | quote }}
+            - name: RHIZA_OBJSTORE_DURABILITY
+              value: {{ .Values.artifact.durability | default "async" | quote }}
+            - name: ARTIFACT_GC_INTERVAL
+              value: {{ .Values.artifact.gc.interval | quote }}
+            - name: ARTIFACT_GC_LIMIT
+              value: {{ .Values.artifact.gc.limit | quote }}
+            - name: ARTIFACT_RHIZA_MODE
+              value: cluster
+            - name: RHIZA_NODE_ID
+              value: $(POD_NAME)
+            - name: RHIZA_CLUSTER_ID
+              value: {{ $rhizaCluster.clusterID | quote }}
+            - name: RHIZA_BIND_ADDR
+              value: "127.0.0.1:0"
+            - name: RHIZA_PEER_ADDR
+              value: {{ printf "0.0.0.0:%d" (int $rhizaCluster.peerPort) | quote }}
+            - name: RHIZA_CLUSTER_MEMBERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $rhizaCluster.existingSecret }}
+                  key: {{ $rhizaCluster.clusterMembersKey }}
+            - name: RHIZA_PEER_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $rhizaCluster.existingSecret }}
+                  key: {{ $rhizaCluster.peerTokensKey }}
+            - name: RHIZA_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $rhizaCluster.existingSecret }}
+                  key: {{ $rhizaCluster.adminTokenKey }}
+            {{- if .Values.artifact.caConfigMap }}
+            - name: SSL_CERT_FILE
+              value: /etc/artifact/ca/ca-certificates.crt
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.artifact.port }}
+              protocol: TCP
+            - name: peer
+              containerPort: {{ $rhizaCluster.peerPort }}
+              protocol: UDP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: {{ .Values.startupProbe.periodSeconds }}
+            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.artifact.rhizaDir }}
+            - name: rhiza-object-config
+              mountPath: /etc/artifact/rhiza
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.artifact.caConfigMap }}
+            - name: local-ca
+              mountPath: /etc/artifact/ca
+              readOnly: true
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: rhiza-object-config
+          {{- if $objectSecret }}
+          secret:
+            secretName: {{ $objectSecret }}
+          {{- else }}
+          configMap:
+            name: {{ $objectConfigMap }}
+          {{- end }}
+            items:
+              - key: {{ .Values.artifact.objectConfigKey }}
+                path: object-store.json
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if .Values.artifact.caConfigMap }}
+        - name: local-ca
+          configMap:
+            name: {{ .Values.artifact.caConfigMap }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if eq $rhizaCluster.topologySpread.whenUnsatisfiable "DoNotSchedule" }}
+      affinity:
+        {{- $affinity := deepCopy (.Values.affinity | default dict) }}
+        {{- $podAntiAffinity := get $affinity "podAntiAffinity" | default dict }}
+        {{- $requiredTerms := get $podAntiAffinity "requiredDuringSchedulingIgnoredDuringExecution" | default list }}
+        {{- $_ := set $podAntiAffinity "requiredDuringSchedulingIgnoredDuringExecution" (append $requiredTerms (dict "labelSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" (include "artifact.name" .) "app.kubernetes.io/instance" .Release.Name)) "topologyKey" "kubernetes.io/hostname")) }}
+        {{- $_ := set $affinity "podAntiAffinity" $podAntiAffinity }}
+        {{- toYaml $affinity | nindent 8 }}
+      {{- else }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml $rhizaCluster.storage.accessModes | nindent 10 }}
+        {{- with $rhizaCluster.storage.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $rhizaCluster.storage.size | quote }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "artifact.fullname" . }}
+  labels:
+    {{- include "artifact.labels" . | nindent 4 }}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "artifact.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- else }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -50,7 +277,11 @@ spec:
           type: RuntimeDefault
       containers:
         - name: artifact
+          {{- if .Values.image.digest }}
+          image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+          {{- else }}
           image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             - name: ARTIFACT_LISTEN
@@ -61,6 +292,12 @@ spec:
               value: /etc/artifact/rhiza/object-store.json
             - name: ARTIFACT_OBJECT_PREFIX
               value: {{ .Values.artifact.objectPrefix | quote }}
+            - name: RHIZA_OBJSTORE_DURABILITY
+              value: {{ .Values.artifact.durability | default "async" | quote }}
+            - name: ARTIFACT_GC_INTERVAL
+              value: {{ .Values.artifact.gc.interval | quote }}
+            - name: ARTIFACT_GC_LIMIT
+              value: {{ .Values.artifact.gc.limit | quote }}
             {{- if .Values.artifact.caConfigMap }}
             - name: SSL_CERT_FILE
               value: /etc/artifact/ca/ca-certificates.crt
@@ -141,4 +378,5 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}
 {{- end }}

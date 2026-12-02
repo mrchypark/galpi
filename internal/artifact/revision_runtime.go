@@ -35,7 +35,6 @@ func revisionRuntimeConfig() (rhiza.Config, string, error) {
 	if rhizaObjectPrefixesOverlap(prefix, cfg.ObjStorePrefix) {
 		return rhiza.Config{}, "", errors.New("ARTIFACT_OBJECT_PREFIX must not overlap the Rhiza archive prefix")
 	}
-	cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
 	return cfg, prefix, nil
 }
 

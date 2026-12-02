@@ -223,6 +223,79 @@ func TestArtifactRecoveryCloudContract(t *testing.T) {
 	}
 }
 
+func TestArtifactAsyncArchiveGracefulRecovery(t *testing.T) {
+	if os.Getenv("ARTIFACT_TEST_CLOUD_CONTRACT") != "1" {
+		t.Skip("requires isolated Floci endpoints")
+	}
+	for _, provider := range []string{"S3", "GCS", "AZURE"} {
+		t.Run(provider, func(t *testing.T) {
+			endpoint, err := url.Parse(os.Getenv("ARTIFACT_TEST_" + provider + "_ENDPOINT"))
+			if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" || net.ParseIP(endpoint.Hostname()) == nil || !net.ParseIP(endpoint.Hostname()).IsLoopback() || endpoint.Port() == "" {
+				t.Fatal("endpoint must be loopback HTTP with port")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+			bucket := fmt.Sprintf("artifact-async-recovery-%d", time.Now().UnixNano())
+			fields := artifactRecoveryCloudConfig(t, ctx, provider, endpoint, bucket)
+			root := t.TempDir()
+			data, config := filepath.Join(root, "data"), filepath.Join(root, "object.json")
+			raw, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(config, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("ARTIFACT_RHIZA_DIR", data)
+			t.Setenv(rhizaBackupDirEnv, "")
+			t.Setenv(rhizaObjectConfigEnv, config)
+			t.Setenv("RHIZA_OBJSTORE_DURABILITY", "async")
+			cfg, err := rhizaConfigFromEnv()
+			if err != nil || cfg.ObjStoreDurability != rhiza.ObjectStoreDurabilityAsync {
+				t.Fatalf("async config: %v", err)
+			}
+			revisions, releases, closeRuntime := artifactRecoveryRuntime(t, ctx, cfg)
+			artifacts := artifactStore{index: revisions}
+			id, err := artifacts.append(ctx, "w", "c", "item", "", "op", "tester", []byte("body"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := releases.CreateRelease(ctx, "w", "c", artifactReleaseManifest{ID: "r1", References: []ArtifactReleaseReference{{Name: "item", Revision: id}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := releases.ActivateRelease(ctx, "w", "c", "r1", 0, "activate"); err != nil {
+				t.Fatal(err)
+			}
+			closeRuntime()
+			if err := os.RemoveAll(data); err != nil {
+				t.Fatal(err)
+			}
+			strict := cfg
+			strict.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+			revisions, releases, closeRuntime = artifactRecoveryRuntime(t, ctx, strict)
+			artifacts = artifactStore{index: revisions}
+			if got, err := artifacts.head(ctx, "w", "c", "item"); err != nil || got != id {
+				t.Fatalf("head=%q err=%v", got, err)
+			}
+			if active, err := releases.ActiveRelease(ctx, "w", "c"); err != nil || active.ReleaseID != "r1" || active.Generation != 1 {
+				t.Fatalf("active=%+v err=%v", active, err)
+			}
+			if retry, err := artifacts.append(ctx, "w", "c", "item", "", "op", "tester", []byte("body")); err != nil || retry != id {
+				t.Fatalf("retry=%q err=%v", retry, err)
+			}
+			closeRuntime()
+			if err := os.RemoveAll(data); err != nil {
+				t.Fatal(err)
+			}
+			revisions, _, closeRuntime = artifactRecoveryRuntime(t, ctx, cfg)
+			defer closeRuntime()
+			if got, err := (artifactStore{index: revisions}).head(ctx, "w", "c", "item"); err != nil || got != id {
+				t.Fatalf("head after switching back to async=%q err=%v", got, err)
+			}
+		})
+	}
+}
+
 func artifactRecoveryRuntime(t *testing.T, ctx context.Context, cfg rhiza.Config) (*revisionStore, *artifactReleaseStore, func()) {
 	t.Helper()
 	store, err := openRhizaConfigured(ctx, cfg)
