@@ -8,6 +8,9 @@ image:
 
 artifact:
   port: 8101
+  tempStorageSize: 1Gi
+  revisionMaxBytes: 3145728
+  blobMaxBytes: 268435456
   durability: async
   gc:
     interval: "1h"

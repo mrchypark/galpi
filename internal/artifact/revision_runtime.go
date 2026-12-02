@@ -57,7 +57,15 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 	if cfg.DataDir != store.dir || contentPrefix == "" {
 		return nil, nil, errors.New("revision storage must use the application's Rhiza directory")
 	}
-	objects, closer, err := newRevisionObjects(ctx, cfg, contentPrefix)
+	limit, err := artifactRevisionBodyLimit()
+	if err != nil {
+		return nil, nil, err
+	}
+	readLimit := limit
+	if readLimit < revisionObjectLimit {
+		readLimit = revisionObjectLimit
+	}
+	objects, closer, err := newRevisionObjectsWithLimit(ctx, cfg, contentPrefix, readLimit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -68,6 +76,7 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 		}
 		return nil, nil, err
 	}
+	index.bodyLimit = limit
 	return index, closer, nil
 }
 

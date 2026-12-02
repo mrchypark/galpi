@@ -38,6 +38,7 @@ type revisionObjects interface {
 type revisionStore struct {
 	index     *rhizaStore
 	objects   revisionObjects
+	bodyLimit int64
 	outbox    *events.OutboxStore
 	nodeID    string
 	mu        sync.Mutex
@@ -53,6 +54,13 @@ type revisionStore struct {
 	resolve          func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
 	lifecycle        *objectLifecycle
 	uploadGeneration *uploadGenerationStore
+}
+
+func (s *revisionStore) revisionBodyLimit() int64 {
+	if s == nil || s.bodyLimit <= 0 {
+		return revisionObjectLimit
+	}
+	return s.bodyLimit
 }
 
 type pendingRevision struct {
@@ -912,7 +920,7 @@ func (s *revisionStore) append(ctx context.Context, record revision.RevisionReco
 	if err := s.ready(ctx); err != nil {
 		return "", err
 	}
-	if record.Workspace == "" || record.Product == "" || record.Document == "" || record.Operation == "" || record.Action == "" || record.Actor == "" || len(body) > revisionObjectLimit {
+	if record.Workspace == "" || record.Product == "" || record.Document == "" || record.Operation == "" || record.Action == "" || record.Actor == "" || int64(len(body)) > s.revisionBodyLimit() {
 		return "", errors.New("invalid revision input")
 	}
 	record.BodyHash = revisionHash(body)

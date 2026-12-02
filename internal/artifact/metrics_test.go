@@ -10,6 +10,30 @@ import (
 	"time"
 )
 
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadline time.Time
+}
+
+func (w *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	w.readDeadline = deadline
+	return nil
+}
+
+func TestArtifactMetricsPreserveReadDeadlineControl(t *testing.T) {
+	deadline := time.Now().Add(time.Hour)
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h := (&artifactMetrics{}).track(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+	}))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", nil))
+	if !w.readDeadline.Equal(deadline) {
+		t.Fatalf("read deadline = %v, want %v", w.readDeadline, deadline)
+	}
+}
+
 func TestArtifactMetricsCountRequestFailures(t *testing.T) {
 	m := &artifactMetrics{startup: 2 * time.Second}
 	h := m.track(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

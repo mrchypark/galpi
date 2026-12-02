@@ -13,6 +13,9 @@ import (
 )
 
 func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhizaStore) (http.Handler, *artifactReleaseStore, error) {
+	if idx == nil {
+		return nil, nil, errors.New("revision index is required")
+	}
 	artifacts := artifactStore{index: idx}
 	releases, err := newArtifactReleaseStore(ctx, artifacts, rhiza)
 	if err != nil {
@@ -37,14 +40,18 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 		}
 		return ArtifactReleaseView{ID: x.ID, Workspace: x.Workspace, Collection: x.Collection, References: refs}
 	}
-	return NewArtifactHTTPHandler(ArtifactHTTPCallbacks{
+	return newArtifactHTTPHandlerWithLimit(ArtifactHTTPCallbacks{
 		WriteArtifact: func(ctx context.Context, ws, col, name string, in ArtifactWrite) (string, error) {
-			id, e := artifacts.append(ctx, ws, col, name, in.Parent, in.Operation, "anonymous", in.Body)
+			id, e := artifacts.appendWithMetadata(ctx, ws, col, name, in.Parent, in.Operation, in.Action, in.Actor, in.Body)
 			return id, translate(e)
 		},
 		ReadArtifact: func(ctx context.Context, ws, col, name, id string) (ArtifactBody, error) {
-			_, body, e := artifacts.read(ctx, ws, col, name, id)
-			return ArtifactBody{Revision: id, Body: body}, translate(e)
+			record, body, e := artifacts.read(ctx, ws, col, name, id)
+			return ArtifactBody{Revision: id, Record: record, Body: body}, translate(e)
+		},
+		OperationArtifact: func(ctx context.Context, ws, col, name, operation string) (ArtifactBody, error) {
+			id, record, body, e := artifacts.operation(ctx, ws, col, name, operation)
+			return ArtifactBody{Revision: id, Record: record, Body: body}, translate(e)
 		},
 		ArtifactHead: func(ctx context.Context, ws, col, name string) (string, error) {
 			id, e := artifacts.head(ctx, ws, col, name)
@@ -123,7 +130,7 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 			}
 			return out, nil
 		},
-	}), releases, nil
+	}, idx.revisionBodyLimit()), releases, nil
 }
 
 var errArtifactListCursor = errors.New("invalid artifact list cursor")
