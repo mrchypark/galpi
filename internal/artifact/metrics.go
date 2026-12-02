@@ -24,6 +24,8 @@ type artifactMetricResponse struct {
 	status int
 }
 
+func (w *artifactMetricResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *artifactMetricResponse) WriteHeader(status int) {
 	if w.status != 0 {
 		return

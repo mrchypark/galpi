@@ -134,3 +134,35 @@ func TestArtifactVersionsAndIdempotency(t *testing.T) {
 		t.Fatal("invalid collection accepted")
 	}
 }
+
+func TestArtifactMetadataOperationAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	index, err := newRevisionStore(ctx, db, &revisionTestObjects{objects: map[string][]byte{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := artifactStore{index: index}
+	operation := "event-1:committed"
+	id, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "knowledge:write", "galpi.user+1", []byte("body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "knowledge:write", "galpi.user+1", []byte("body")); err != nil || retry != id {
+		t.Fatalf("retry=%q err=%v", retry, err)
+	}
+	if _, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "knowledge:publish", "galpi.user+1", []byte("body")); !errors.Is(err, errRevisionConflict) {
+		t.Fatalf("action conflict=%v", err)
+	}
+	gotID, record, body, err := store.operation(ctx, "w", "pages", "home", operation)
+	if err != nil || gotID != id || record.Operation != operation || record.Action != "knowledge:write" || record.Actor != "galpi.user+1" || string(body) != "body" {
+		t.Fatalf("operation=%q record=%+v body=%q err=%v", gotID, record, body, err)
+	}
+	if _, err := store.appendWithMetadata(ctx, "w", "pages", "other", "", "event-2:committed", "knowledge:write", "galpi:bad", nil); err == nil {
+		t.Fatal("invalid actor accepted")
+	}
+}

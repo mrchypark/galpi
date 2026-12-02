@@ -11,10 +11,18 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	revisioncontract "github.com/mrchypark/galpi/internal/revision"
 )
 
 const artifactHTTPPrefix = "/api/v1/artifact/workspaces/"
-const artifactHTTPMaxBody = 1 << 20
+const artifactHTTPMaxBody int64 = 3 << 20
+const artifactHTTPMaxConfiguredBody int64 = 1 << 30
+const artifactHTTPMetadataEnvelope int64 = 2 << 10
+const artifactHTTPResponseEnvelope int64 = 4 << 10
+const artifactHTTPMaxReleaseRequest = 1 << 20
+const artifactHTTPMaxReleaseResponse = 2 << 20
+const artifactHTTPMinMetadataResponse = 2 << 20
 const artifactHTTPMaxPage = 100
 
 var ErrArtifactHTTPNotFound = errors.New("artifact not found")
@@ -23,27 +31,31 @@ var ErrArtifactHTTPInvalidCursor = errors.New("invalid artifact cursor")
 
 // ArtifactHTTPCallbacks keeps the HTTP boundary independent from storage clients.
 type ArtifactHTTPCallbacks struct {
-	WriteArtifact    func(context.Context, string, string, string, ArtifactWrite) (string, error)
-	ReadArtifact     func(context.Context, string, string, string, string) (ArtifactBody, error)
-	ArtifactHead     func(context.Context, string, string, string) (string, error)
-	ArtifactVersions func(context.Context, string, string, string, string, int) ([]artifactVersion, string, error)
-	ListArtifacts    func(context.Context, string, string, string, int) (ArtifactListPage, error)
-	ListReleases     func(context.Context, string, string, string, int) (ArtifactReleaseListPage, error)
-	CreateRelease    func(context.Context, string, string, ArtifactReleaseView) (ArtifactReleaseView, error)
-	ReadRelease      func(context.Context, string, string, string) (ArtifactReleaseView, error)
-	ReadActive       func(context.Context, string, string) (ArtifactReleaseActivation, error)
-	Activate         func(context.Context, string, string, string, int64, string) (ArtifactReleaseActivation, error)
-	History          func(context.Context, string, string, string, int) (ArtifactReleaseHistoryPage, error)
+	WriteArtifact     func(context.Context, string, string, string, ArtifactWrite) (string, error)
+	ReadArtifact      func(context.Context, string, string, string, string) (ArtifactBody, error)
+	OperationArtifact func(context.Context, string, string, string, string) (ArtifactBody, error)
+	ArtifactHead      func(context.Context, string, string, string) (string, error)
+	ArtifactVersions  func(context.Context, string, string, string, string, int) ([]artifactVersion, string, error)
+	ListArtifacts     func(context.Context, string, string, string, int) (ArtifactListPage, error)
+	ListReleases      func(context.Context, string, string, string, int) (ArtifactReleaseListPage, error)
+	CreateRelease     func(context.Context, string, string, ArtifactReleaseView) (ArtifactReleaseView, error)
+	ReadRelease       func(context.Context, string, string, string) (ArtifactReleaseView, error)
+	ReadActive        func(context.Context, string, string) (ArtifactReleaseActivation, error)
+	Activate          func(context.Context, string, string, string, int64, string) (ArtifactReleaseActivation, error)
+	History           func(context.Context, string, string, string, int) (ArtifactReleaseHistoryPage, error)
 }
 
 type ArtifactWrite struct {
 	Parent    string `json:"parent"`
 	Operation string `json:"operation"`
+	Action    string `json:"action,omitempty"`
+	Actor     string `json:"actor,omitempty"`
 	Body      []byte `json:"body"`
 }
 type ArtifactBody struct {
-	Revision string `json:"revision"`
-	Body     []byte `json:"body"`
+	Revision string                          `json:"revision"`
+	Record   revisioncontract.RevisionRecord `json:"record"`
+	Body     []byte                          `json:"body"`
 }
 type ArtifactListPage struct {
 	Artifacts  []string `json:"artifacts"`
@@ -65,10 +77,20 @@ type ArtifactReleaseView struct {
 }
 
 func NewArtifactHTTPHandler(callbacks ArtifactHTTPCallbacks) http.Handler {
-	return artifactHTTPHandler{callbacks}
+	return newArtifactHTTPHandlerWithLimit(callbacks, artifactHTTPMaxBody)
 }
 
-type artifactHTTPHandler struct{ callbacks ArtifactHTTPCallbacks }
+func newArtifactHTTPHandlerWithLimit(callbacks ArtifactHTTPCallbacks, bodyLimit int64) http.Handler {
+	if bodyLimit < 1 || bodyLimit > artifactHTTPMaxConfiguredBody {
+		bodyLimit = artifactHTTPMaxBody
+	}
+	return artifactHTTPHandler{callbacks: callbacks, bodyLimit: bodyLimit}
+}
+
+type artifactHTTPHandler struct {
+	callbacks ArtifactHTTPCallbacks
+	bodyLimit int64
+}
 
 func (h artifactHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -86,6 +108,8 @@ func (h artifactHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.list(w, r, ws, col)
 	case r.Method == http.MethodPut && len(p) == 2 && p[0] == "artifacts":
 		h.write(w, r, ws, col, p[1])
+	case r.Method == http.MethodGet && len(p) == 2 && p[0] == "artifacts":
+		h.operation(w, r, ws, col, p[1])
 	case r.Method == http.MethodGet && len(p) == 3 && p[0] == "artifacts" && p[2] == "head":
 		h.head(w, r, ws, col, p[1])
 	case r.Method == http.MethodGet && len(p) == 3 && p[0] == "artifacts" && p[2] == "versions":
@@ -151,7 +175,7 @@ func (h artifactHTTPHandler) list(w http.ResponseWriter, r *http.Request, ws, co
 			return
 		}
 	}
-	artifactHTTPJSON(w, out)
+	h.json(w, out)
 }
 func (h artifactHTTPHandler) write(w http.ResponseWriter, r *http.Request, ws, col, name string) {
 	if h.callbacks.WriteArtifact == nil {
@@ -162,10 +186,20 @@ func (h artifactHTTPHandler) write(w http.ResponseWriter, r *http.Request, ws, c
 		return
 	}
 	var in ArtifactWrite
-	if !artifactHTTPDecode(w, r, &in) {
+	if !artifactHTTPDecode(w, r, artifactHTTPArtifactRequestLimit(h.bodyLimit), &in) {
 		return
 	}
-	if !artifactHTTPRevision(in.Parent) || !artifactHTTPID(in.Operation) {
+	if in.Actor == "" {
+		in.Actor = "anonymous"
+	}
+	if in.Action == "" {
+		in.Action = "artifact.write"
+	}
+	if int64(len(in.Body)) > h.bodyLimit {
+		http.Error(w, "artifact body exceeds size limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if !artifactHTTPRevision(in.Parent) || !artifactHTTPMetadata(in.Operation) || !artifactHTTPMetadata(in.Action) || !artifactHTTPActor(in.Actor) {
 		http.Error(w, "invalid artifact write", 400)
 		return
 	}
@@ -177,7 +211,7 @@ func (h artifactHTTPHandler) write(w http.ResponseWriter, r *http.Request, ws, c
 		http.Error(w, "invalid artifact result", http.StatusBadGateway)
 		return
 	}
-	artifactHTTPJSON(w, map[string]string{"revision": id})
+	h.json(w, map[string]string{"revision": id})
 }
 func (h artifactHTTPHandler) read(w http.ResponseWriter, r *http.Request, ws, col, name, id string) {
 	if h.callbacks.ReadArtifact == nil {
@@ -195,11 +229,34 @@ func (h artifactHTTPHandler) read(w http.ResponseWriter, r *http.Request, ws, co
 	if !artifactHTTPResult(w, e) {
 		return
 	}
-	if out.Revision != id || len(out.Body) > artifactHTTPMaxBody {
+	if !artifactHTTPBody(out, ws, col, name, "", h.bodyLimit) || out.Revision != id {
 		http.Error(w, "invalid artifact result", 502)
 		return
 	}
-	artifactHTTPJSON(w, out)
+	h.json(w, out)
+}
+func (h artifactHTTPHandler) operation(w http.ResponseWriter, r *http.Request, ws, col, name string) {
+	if h.callbacks.OperationArtifact == nil {
+		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !artifactHTTPNoBody(w, r) {
+		return
+	}
+	operation, ok := artifactHTTPOperationQuery(r)
+	if !ok {
+		http.Error(w, "invalid artifact operation", http.StatusBadRequest)
+		return
+	}
+	out, e := h.callbacks.OperationArtifact(r.Context(), ws, col, name, operation)
+	if !artifactHTTPResult(w, e) {
+		return
+	}
+	if !artifactHTTPBody(out, ws, col, name, operation, h.bodyLimit) {
+		http.Error(w, "invalid artifact result", http.StatusBadGateway)
+		return
+	}
+	h.json(w, out)
 }
 func (h artifactHTTPHandler) head(w http.ResponseWriter, r *http.Request, ws, col, name string) {
 	if h.callbacks.ArtifactHead == nil {
@@ -217,7 +274,7 @@ func (h artifactHTTPHandler) head(w http.ResponseWriter, r *http.Request, ws, co
 		http.Error(w, "invalid artifact result", http.StatusBadGateway)
 		return
 	}
-	artifactHTTPJSON(w, map[string]string{"revision": id})
+	h.json(w, map[string]string{"revision": id})
 }
 func (h artifactHTTPHandler) versions(w http.ResponseWriter, r *http.Request, ws, col, name string) {
 	if h.callbacks.ArtifactVersions == nil {
@@ -245,7 +302,7 @@ func (h artifactHTTPHandler) versions(w http.ResponseWriter, r *http.Request, ws
 			return
 		}
 	}
-	artifactHTTPJSON(w, struct {
+	h.json(w, struct {
 		Versions   []artifactVersion `json:"versions"`
 		NextCursor string            `json:"next_cursor,omitempty"`
 	}{vs, next})
@@ -259,7 +316,7 @@ func (h artifactHTTPHandler) createRelease(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var in ArtifactReleaseView
-	if !artifactHTTPDecode(w, r, &in) {
+	if !artifactHTTPDecode(w, r, artifactHTTPMaxReleaseRequest, &in) {
 		return
 	}
 	if !artifactHTTPRelease(in, ws, col) {
@@ -274,7 +331,7 @@ func (h artifactHTTPHandler) createRelease(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid release result", http.StatusBadGateway)
 		return
 	}
-	artifactHTTPJSON(w, out)
+	h.releaseJSON(w, out)
 }
 func (h artifactHTTPHandler) listReleases(w http.ResponseWriter, r *http.Request, ws, col string) {
 	if h.callbacks.ListReleases == nil {
@@ -302,7 +359,7 @@ func (h artifactHTTPHandler) listReleases(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	artifactHTTPJSON(w, out)
+	h.releaseJSON(w, out)
 }
 func (h artifactHTTPHandler) readRelease(w http.ResponseWriter, r *http.Request, ws, col, id string) {
 	if h.callbacks.ReadRelease == nil {
@@ -320,7 +377,7 @@ func (h artifactHTTPHandler) readRelease(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "invalid release result", http.StatusBadGateway)
 		return
 	}
-	artifactHTTPJSON(w, out)
+	h.releaseJSON(w, out)
 }
 func (h artifactHTTPHandler) active(w http.ResponseWriter, r *http.Request, ws, col string) {
 	if h.callbacks.ReadActive == nil || h.callbacks.ReadRelease == nil {
@@ -346,7 +403,7 @@ func (h artifactHTTPHandler) active(w http.ResponseWriter, r *http.Request, ws, 
 		http.Error(w, "invalid release result", http.StatusBadGateway)
 		return
 	}
-	artifactHTTPJSON(w, struct {
+	h.releaseJSON(w, struct {
 		ArtifactReleaseActivation
 		Release ArtifactReleaseView `json:"release"`
 	}{a, rel})
@@ -364,7 +421,7 @@ func (h artifactHTTPHandler) activate(w http.ResponseWriter, r *http.Request, ws
 		ExpectedGeneration int64  `json:"expected_generation"`
 		Operation          string `json:"operation"`
 	}
-	if !artifactHTTPDecode(w, r, &in) {
+	if !artifactHTTPDecode(w, r, artifactHTTPMaxReleaseRequest, &in) {
 		return
 	}
 	if !artifactHTTPID(in.ReleaseID) || !artifactHTTPID(in.Operation) || in.ExpectedGeneration < 0 {
@@ -387,7 +444,7 @@ func (h artifactHTTPHandler) activate(w http.ResponseWriter, r *http.Request, ws
 		http.Error(w, "invalid activation result", http.StatusBadGateway)
 		return
 	}
-	artifactHTTPJSON(w, out)
+	h.releaseJSON(w, out)
 }
 func (h artifactHTTPHandler) history(w http.ResponseWriter, r *http.Request, ws, col string) {
 	if h.callbacks.History == nil {
@@ -415,7 +472,7 @@ func (h artifactHTTPHandler) history(w http.ResponseWriter, r *http.Request, ws,
 			return
 		}
 	}
-	artifactHTTPJSON(w, out)
+	h.releaseJSON(w, out)
 }
 func artifactHTTPReferences(refs []ArtifactReleaseReference) bool {
 	seen := map[string]bool{}
@@ -462,13 +519,13 @@ func artifactHTTPJSONRequest(w http.ResponseWriter, r *http.Request) bool {
 	}
 	return true
 }
-func artifactHTTPDecode(w http.ResponseWriter, r *http.Request, out any) bool {
-	raw, e := io.ReadAll(io.LimitReader(r.Body, artifactHTTPMaxBody+1))
+func artifactHTTPDecode(w http.ResponseWriter, r *http.Request, limit int64, out any) bool {
+	raw, e := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if e != nil {
 		http.Error(w, "invalid JSON body", 400)
 		return false
 	}
-	if len(raw) > artifactHTTPMaxBody {
+	if int64(len(raw)) > limit {
 		http.Error(w, "request body exceeds size limit", http.StatusRequestEntityTooLarge)
 		return false
 	}
@@ -524,9 +581,17 @@ func artifactHTTPPage(w http.ResponseWriter, r *http.Request) (string, int, bool
 func artifactHTTPCursor(next, cur string) bool {
 	return len(next) <= 1024 && !strings.ContainsAny(next, "\r\n\x00") && (next == "" || next != cur)
 }
-func artifactHTTPJSON(w http.ResponseWriter, x any) {
+func (h artifactHTTPHandler) json(w http.ResponseWriter, x any) {
+	h.writeJSON(w, x, artifactHTTPArtifactResponseLimit(h.bodyLimit))
+}
+
+func (h artifactHTTPHandler) releaseJSON(w http.ResponseWriter, x any) {
+	h.writeJSON(w, x, artifactHTTPMaxReleaseResponse)
+}
+
+func (h artifactHTTPHandler) writeJSON(w http.ResponseWriter, x any, limit int64) {
 	raw, e := json.Marshal(x)
-	if e != nil || len(raw) > 2*artifactHTTPMaxBody {
+	if e != nil || int64(len(raw)) > limit {
 		http.Error(w, "artifact response exceeds size limit", 502)
 		return
 	}
@@ -535,6 +600,37 @@ func artifactHTTPJSON(w http.ResponseWriter, x any) {
 }
 func artifactHTTPID(x string) bool       { return artifactIdentifier.MatchString(x) }
 func artifactHTTPRevision(x string) bool { return x == "" || (len(x) == 64 && artifactHTTPID(x)) }
+func artifactHTTPMetadata(x string) bool { return len(x) <= 256 && artifactMetadata.MatchString(x) }
+func artifactHTTPActor(x string) bool    { return artifactActor.MatchString(x) }
+
+func artifactHTTPOperationQuery(r *http.Request) (string, bool) {
+	q := r.URL.Query()
+	values, ok := q["operation"]
+	if !ok || len(q) != 1 || len(values) != 1 || !artifactHTTPMetadata(values[0]) {
+		return "", false
+	}
+	return values[0], true
+}
+
+func artifactHTTPBody(x ArtifactBody, workspace, collection, name, operation string, bodyLimit int64) bool {
+	r := x.Record
+	return x.Revision != "" && artifactHTTPRevision(x.Revision) && int64(len(x.Body)) <= bodyLimit &&
+		r.Workspace == workspace && r.Product == artifactProduct(collection) && r.Document == name &&
+		artifactHTTPRevision(r.Parent) && artifactHTTPMetadata(r.Operation) && artifactHTTPMetadata(r.Action) && artifactHTTPActor(r.Actor) &&
+		(operation == "" || r.Operation == operation)
+}
+
+func artifactHTTPArtifactRequestLimit(bodyLimit int64) int64 {
+	return (bodyLimit+2)/3*4 + artifactHTTPMetadataEnvelope
+}
+
+func artifactHTTPArtifactResponseLimit(bodyLimit int64) int64 {
+	limit := (bodyLimit+2)/3*4 + artifactHTTPResponseEnvelope
+	if limit < artifactHTTPMinMetadataResponse {
+		return artifactHTTPMinMetadataResponse
+	}
+	return limit
+}
 func artifactHTTPArtifact(ws, col, name string) string {
 	return artifactHTTPPrefix + ws + "/collections/" + col + "/artifacts/" + name
 }

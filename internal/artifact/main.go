@@ -78,6 +78,14 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 	if err != nil {
 		return err
 	}
+	blobHandler, err := newBlobHTTPHandler(index.objects)
+	if err != nil {
+		return err
+	}
+	api := http.NewServeMux()
+	api.Handle("/api/v1/blobs/", blobHandler)
+	api.Handle("/", handler)
+	handler = api
 	if err := artifactReady(ctx, store, index, releases); err != nil {
 		return err
 	}
@@ -124,6 +132,12 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 }
 
 func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error {
+	if _, err := artifactRevisionBodyLimit(); err != nil {
+		return err
+	}
+	if _, err := artifactBlobBodyLimit(); err != nil {
+		return err
+	}
 	if !cfg.Local {
 		if err := validateRhizaHAIdentity(cfg); err != nil {
 			return err
