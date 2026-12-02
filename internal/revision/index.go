@@ -13,6 +13,9 @@ type RevisionRecord struct {
 	Action    string `json:"action"`
 	Actor     string `json:"actor"`
 	BodyHash  string `json:"body_hash"`
+	// BodyKey is the immutable object location. Empty records are legacy and
+	// use BodyHash as their object key.
+	BodyKey string `json:"body_key,omitempty"`
 }
 
 // RevisionIndex persists immutable payloads and advances one document head by CAS.

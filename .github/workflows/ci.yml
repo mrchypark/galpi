@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Go tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: go test ./...
+
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Lint chart
+        run: helm lint deploy/charts/galpi
+
+      - name: Check HA scheduling and disruption budget
+        run: sh deploy/charts/galpi/tests/ha-render.sh
+
+      - name: Render enabled chart
+        run: >-
+          helm template galpi deploy/charts/galpi
+          --set enabled=true
+          --set image.repository=example.com/galpi
+          --set image.tag=ci
+          --set artifact.objectSecret=ci-object-config
+          --set artifact.objectPrefix=ci-artifacts
+
+      - name: Check digest and network policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          helm template galpi deploy/charts/galpi \
+            --set enabled=true --set image.repository=example.com/galpi \
+            --set image.digest="$digest" --set artifact.objectSecret=ci-object-config \
+            --set artifact.objectPrefix=ci-artifacts --set networkPolicy.enabled=true \
+            --set 'networkPolicy.allowedSources[0].podSelector.matchLabels.app=client' > /tmp/galpi-chart.yaml
+          grep -F "image: \"example.com/galpi@$digest\"" /tmp/galpi-chart.yaml
+          grep -F 'kind: NetworkPolicy' /tmp/galpi-chart.yaml
+          grep -F 'app: client' /tmp/galpi-chart.yaml
+          grep -A1 'name: RHIZA_OBJSTORE_DURABILITY' /tmp/galpi-chart.yaml | grep -F 'value: "async"'
+          helm template galpi deploy/charts/galpi \
+            --set enabled=true --set image.repository=example.com/galpi --set image.tag=ci \
+            --set artifact.objectSecret=ci-object-config --set artifact.objectPrefix=ci-artifacts \
+            --set artifact.durability=before-ack > /tmp/galpi-before-ack-chart.yaml
+          grep -A1 'name: RHIZA_OBJSTORE_DURABILITY' /tmp/galpi-before-ack-chart.yaml | grep -F 'value: "before-ack"'
+
+      - name: Render three-voter chart
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm template galpi deploy/charts/galpi \
+            --set enabled=true --set image.repository=example.com/galpi --set image.tag=ci \
+            --set artifact.objectSecret=ci-object-config --set artifact.objectPrefix=ci-artifacts \
+            --set rhiza.cluster.enabled=true --set rhiza.cluster.clusterID=ci \
+            --set rhiza.cluster.existingSecret=ci-peers --set networkPolicy.enabled=true > /tmp/galpi-ha-chart.yaml
+          grep -F 'kind: StatefulSet' /tmp/galpi-ha-chart.yaml
+          grep -F 'publishNotReadyAddresses: true' /tmp/galpi-ha-chart.yaml
+          grep -F 'protocol: UDP' /tmp/galpi-ha-chart.yaml
+
+  floci-contract:
+    name: Floci contract (S3, GCS, Azure)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run isolated contract
+        env:
+          GOTOOLCHAIN: local
+          GOFLAGS: -mod=readonly
+        run: |
+          sh ./scripts/rhiza-cloud-contract-lib-test.sh
+          ./scripts/rhiza-cloud-contract.sh

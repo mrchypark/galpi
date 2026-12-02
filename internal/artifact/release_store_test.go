@@ -93,6 +93,34 @@ func TestArtifactReleaseStoreRhizaActivationRetryRollbackAndABA(t *testing.T) {
 	}
 }
 
+func TestReleaseIdenticalPendingRequestOnAnotherVoterIsRetryable(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	idx, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := newArtifactReleaseStore(ctx, artifactStore{index: idx}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, data := pendingReleaseForTest(t, "w", "c", artifactReleaseManifest{ID: "release", References: []ArtifactReleaseReference{}})
+	key := revisionHash([]byte(pending.Request.RequestID))
+	if err := objects.PutIfAbsent(ctx, artifactReleasePendingKind+"/"+key, data); err != nil {
+		t.Fatal(err)
+	}
+	pending.NodeID = "other-voter"
+	_, err = store.executeConfirmed(ctx, pending)
+	if err == nil || errors.Is(err, errRevisionConflict) {
+		t.Fatalf("identical in-flight retry should be transient, not a conflict: %v", err)
+	}
+}
+
 func TestArtifactReleaseStoreRejectsInvalidReferences(t *testing.T) {
 	ctx := context.Background()
 	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
