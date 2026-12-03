@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -87,5 +88,42 @@ func TestDriveMetadataGuardRejectsExistingRevisions(t *testing.T) {
 	}
 	if err := ensureEmptyDriveMetadata(ctx, index); err == nil {
 		t.Fatal("new Drive backend accepted existing revision metadata")
+	}
+}
+
+func TestDriveBackendBindingConcurrentProvidersHaveOneWinner(t *testing.T) {
+	ctx := context.Background()
+	store := &sweepObservationStore{backend: &providerObservationBackend{now: time.Unix(1, 0)}}
+	bindings := [][]byte{[]byte(`{"provider":"native"}`), []byte(`{"provider":"drive","folder_id":"folder","account_id":"account"}`)}
+	const nodes = 6
+	start := make(chan struct{})
+	results := make(chan struct {
+		provider int
+		err      error
+	}, nodes)
+	var group sync.WaitGroup
+	for node := range nodes {
+		group.Add(1)
+		go func(provider int) {
+			defer group.Done()
+			<-start
+			results <- struct {
+				provider int
+				err      error
+			}{provider, bindRevisionBodyBackend(ctx, store, bindings[provider])}
+		}(node % len(bindings))
+	}
+	close(start)
+	group.Wait()
+	close(results)
+	winner, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for result := range results {
+		expected := bytes.Equal(winner.Body, bindings[result.provider])
+		if (result.err == nil) != expected {
+			t.Fatalf("provider=%d accepted=%t expected=%t err=%v", result.provider, result.err == nil, expected, result.err)
+		}
 	}
 }

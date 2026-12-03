@@ -37,6 +37,13 @@ if grep -F 'ARTIFACT_DRIVE_CONFIG' "$rendered"; then
   exit 1
 fi
 
+# Drive is optional even when an existing release has no Drive values.
+render --set artifact.drive=null
+if grep -F 'ARTIFACT_DRIVE_CONFIG' "$rendered"; then
+  echo 'an absent Drive value must preserve native storage' >&2
+  exit 1
+fi
+
 render --set artifact.drive.configSecret=drive-config \
   --set artifact.drive.authSecret=drive-auth
 grep -F 'kind: Deployment' "$rendered"

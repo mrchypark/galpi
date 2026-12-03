@@ -41,6 +41,7 @@ type driveGoauthyConfig struct {
 	issuerTransport      http.RoundTripper
 	googleTransport      http.RoundTripper
 	now                  func() time.Time
+	wait                 func(context.Context, time.Duration) error
 }
 type driveGoauthyRoundTripper struct {
 	cfg              driveGoauthyConfig
@@ -49,6 +50,7 @@ type driveGoauthyRoundTripper struct {
 	issuerClient     *http.Client
 	google           http.RoundTripper
 	now              func() time.Time
+	wait             func(context.Context, time.Duration) error
 	gate             chan struct{}
 	delegation       string
 	delegationExpiry time.Time
@@ -70,7 +72,11 @@ func newDriveGoauthyClient(c driveGoauthyConfig) (*http.Client, error) {
 		now = time.Now
 	}
 	c.Scopes = append([]string(nil), c.Scopes...)
-	t := &driveGoauthyRoundTripper{cfg: c, issuer: issuer, key: key, now: now, google: driveGoauthyBaseTransport(c.googleTransport), issuerClient: &http.Client{Transport: driveGoauthyBaseTransport(c.issuerTransport), Timeout: 10 * time.Second, CheckRedirect: driveGoauthyRejectRedirect}, gate: make(chan struct{}, 1), lastVersion: c.CredentialVersion}
+	wait := c.wait
+	if wait == nil {
+		wait = driveGoauthyWait
+	}
+	t := &driveGoauthyRoundTripper{cfg: c, issuer: issuer, key: key, now: now, wait: wait, google: driveGoauthyBaseTransport(c.googleTransport), issuerClient: &http.Client{Transport: driveGoauthyBaseTransport(c.issuerTransport), Timeout: 10 * time.Second, CheckRedirect: driveGoauthyRejectRedirect}, gate: make(chan struct{}, 1), lastVersion: c.CredentialVersion}
 	return &http.Client{Transport: t, CheckRedirect: driveGoauthyRejectRedirect}, nil
 }
 func (t *driveGoauthyRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -117,31 +123,9 @@ func (t *driveGoauthyRoundTripper) credential(ctx context.Context) (string, erro
 		return "", e
 	}
 	if status == 404 {
-		ready, state, version, e := t.status(ctx, d)
+		v, status, e = t.recoverCredential(ctx, d)
 		if e != nil {
 			return "", e
-		}
-		if state == "refreshing" {
-			return "", errDriveGoauthyRetryable
-		}
-		if !ready || state != "ready" {
-			return "", errors.New("drive goauthy: credential is not ready")
-		}
-		// A verified status is also an observation of the credential version.
-		// A later delivery must not regress behind it.
-		t.lastVersion = version
-		v, status, e = t.fetch(ctx, d)
-		if e != nil {
-			return "", e
-		}
-		if status == 404 {
-			if e = t.refresh(ctx, d, version); e != nil {
-				return "", e
-			}
-			v, status, e = t.fetch(ctx, d)
-			if e != nil {
-				return "", e
-			}
 		}
 	}
 	if status != 200 {
@@ -153,6 +137,56 @@ func (t *driveGoauthyRoundTripper) credential(ctx context.Context) (string, erro
 	t.lastVersion = v.CredentialVersion
 	return v.AccessToken, nil
 }
+func (t *driveGoauthyRoundTripper) recoverCredential(ctx context.Context, d string) (driveGoauthyDelivery, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	refreshAttempted := false
+	for waits := 0; ; {
+		ready, state, version, e := t.status(ctx, d)
+		if e != nil {
+			return driveGoauthyDelivery{}, 0, e
+		}
+		if version > t.lastVersion {
+			t.lastVersion = version
+		}
+		if state == "refreshing" {
+			if waits == 12 {
+				return driveGoauthyDelivery{}, 0, errDriveGoauthyRetryable
+			}
+			waits++
+			if e = t.wait(ctx, 5*time.Second); e != nil {
+				return driveGoauthyDelivery{}, 0, e
+			}
+			continue
+		}
+		if !ready || state != "ready" {
+			return driveGoauthyDelivery{}, 0, errors.New("drive goauthy: credential is not ready")
+		}
+		// A verified status is also an observation of the credential version.
+		// A later delivery must not regress behind it.
+		v, status, e := t.fetch(ctx, d)
+		if e != nil || status != 404 {
+			return v, status, e
+		}
+		if refreshAttempted {
+			return v, status, nil
+		}
+		refreshAttempted = true
+		if e = t.refresh(ctx, d, version); e == nil {
+			return t.fetch(ctx, d)
+		}
+		if !errors.Is(e, errDriveGoauthyRetryable) {
+			return driveGoauthyDelivery{}, 0, e
+		}
+		if waits == 12 {
+			return driveGoauthyDelivery{}, 0, e
+		}
+		waits++
+		if e = t.wait(ctx, 5*time.Second); e != nil {
+			return driveGoauthyDelivery{}, 0, e
+		}
+	}
+}
 func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string, error) {
 	if t.delegation != "" && t.delegationExpiry.After(t.now()) {
 		return t.delegation, nil
@@ -161,7 +195,7 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 	if e != nil {
 		return "", driveGoauthyContextError(ctx)
 	}
-	secret, e := readDriveGoauthyToken(t.cfg.ClientSecretFile)
+	secret, e := readDriveGoauthySecret(t.cfg.ClientSecretFile)
 	if e != nil {
 		return "", driveGoauthyContextError(ctx)
 	}
@@ -179,7 +213,8 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 		if e != nil {
 			return "", errors.New("drive goauthy: token request failed")
 		}
-		r.Header = http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte(t.cfg.ConsumerClientID+":"+secret))}}
+		r.Header = http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}
+		r.SetBasicAuth(url.QueryEscape(t.cfg.ConsumerClientID), url.QueryEscape(secret))
 		r.Header.Set("DPoP", proof)
 		started := t.now()
 		resp, e := t.issuerClient.Do(r)
@@ -423,6 +458,28 @@ func readDriveGoauthyToken(name string) (string, error) {
 	}
 	return v, nil
 }
+func readDriveGoauthySecret(name string) (string, error) {
+	f, e := os.Open(name)
+	if e != nil {
+		return "", e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, driveGoauthyTokenLimit+1))
+	if e != nil || len(b) > driveGoauthyTokenLimit {
+		return "", errors.New("invalid secret")
+	}
+	v := string(b)
+	switch {
+	case strings.HasSuffix(v, "\r\n"):
+		v = strings.TrimSuffix(v, "\r\n")
+	case strings.HasSuffix(v, "\n") || strings.HasSuffix(v, "\r"):
+		v = v[:len(v)-1]
+	}
+	if v == "" || strings.ContainsAny(v, "\r\n\x00") {
+		return "", errors.New("invalid secret")
+	}
+	return v, nil
+}
 func validDriveGoauthyToken(v string) bool {
 	return v != "" && len(v) <= driveGoauthyTokenLimit && !strings.ContainsAny(v, " \t\r\n\x00")
 }
@@ -440,6 +497,16 @@ func driveGoauthyContextError(ctx context.Context) error {
 		return e
 	}
 	return errors.New("drive goauthy: request failed")
+}
+func driveGoauthyWait(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 type driveGoauthyKey struct {
