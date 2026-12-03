@@ -82,8 +82,10 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 	if err != nil {
 		return err
 	}
+	defer blobHandler.Close()
 	api := http.NewServeMux()
 	api.Handle("/api/v1/blobs/", blobHandler)
+	api.Handle("/api/v1/maintenance/peers/", peerRecoveryHTTPHandler(index))
 	api.Handle("/", handler)
 	handler = api
 	if err := artifactReady(ctx, store, index, releases); err != nil {
@@ -132,6 +134,12 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 }
 
 func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error {
+	if err := validateArtifactBlobCacheConfig(); err != nil {
+		return err
+	}
+	if _, err := revisionUploadRuntimeLimitsFromEnv(); err != nil {
+		return err
+	}
 	if _, err := artifactRevisionBodyLimit(); err != nil {
 		return err
 	}

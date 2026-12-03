@@ -75,6 +75,25 @@ func pendingReleaseForTest(t *testing.T, workspace, collection string, release a
 	return pending, data
 }
 
+func TestArtifactReleaseRecoveryInitializesMissingSchema(t *testing.T) {
+	ctx := context.Background()
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	index := newRevisionTestStore(t, objects)
+	// An older async archive can predate release schema while the object
+	// store already contains an intent from the lost writer.
+	pending, data := pendingReleaseForTest(t, "w", "pages", artifactReleaseManifest{ID: "recover", References: []ArtifactReleaseReference{}})
+	if err := objects.PutIfAbsent(ctx, artifactReleasePendingKind+"/"+revisionHash([]byte(pending.Request.RequestID)), data); err != nil {
+		t.Fatal(err)
+	}
+	store, err := newArtifactReleaseStore(ctx, artifactStore{index: index}, index.index)
+	if err != nil {
+		t.Fatalf("recover intent without release schema: %v", err)
+	}
+	if _, err := store.ReadRelease(ctx, "w", "pages", "recover"); err != nil {
+		t.Fatalf("read recovered release: %v", err)
+	}
+}
+
 func TestArtifactReleaseRecoveryReplaysExpiredDurableIntentAfterLostPutAck(t *testing.T) {
 	ctx := context.Background()
 	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
@@ -97,7 +116,8 @@ func TestArtifactReleaseRecoveryReplaysExpiredDurableIntentAfterLostPutAck(t *te
 		executed = true
 		return rhiza.ExecuteResponse{}, errors.New("must not execute after a lost object acknowledgement")
 	}
-	if _, err := store.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "lost-ack", References: []ArtifactReleaseReference{}}); err == nil {
+	pending, _ := pendingReleaseForTest(t, "w", "pages", artifactReleaseManifest{ID: "lost-ack", References: []ArtifactReleaseReference{}})
+	if _, err := store.executeConfirmed(ctx, pending); err == nil {
 		t.Fatal("accepted a lost durable-intent acknowledgement")
 	}
 	if executed {
@@ -142,7 +162,8 @@ func TestArtifactReleaseStoreRetriesAbsentPendingIntentBeforeExecute(t *testing.
 		executions++
 		return execute(ctx, request)
 	}
-	if _, err := store.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "retry-put", References: []ArtifactReleaseReference{}}); err == nil {
+	pending, _ := pendingReleaseForTest(t, "w", "pages", artifactReleaseManifest{ID: "retry-put", References: []ArtifactReleaseReference{}})
+	if _, err := store.executeConfirmed(ctx, pending); err == nil {
 		t.Fatal("accepted an absent durable intent")
 	}
 	if executions != 0 {
@@ -192,13 +213,14 @@ func TestArtifactReleaseOwnerRecoversCompactedPendingReceipt(t *testing.T) {
 		}
 		return rhiza.ExecuteResponse{}, errors.New("lost execute acknowledgement")
 	}
-	if _, err := owner.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "compacted", References: []ArtifactReleaseReference{}}); err == nil {
+	pending, _ := pendingReleaseForTest(t, "w", "pages", artifactReleaseManifest{ID: "compacted", References: []ArtifactReleaseReference{}})
+	if _, err := owner.executeConfirmed(ctx, pending); err == nil {
 		t.Fatal("accepted lost execute acknowledgement")
 	}
 	if owner.pending == nil || !owner.pendingExecutionStarted {
 		t.Fatal("owner did not retain its uncertain pending intent")
 	}
-	pending := *owner.pending
+	pending = *owner.pending
 	peer := releaseRecoveryStore(index, objects, index.index.db.ResolveExecute)
 	if err := peer.confirmAndMarkResolved(ctx, pending, rhiza.ExecuteResponse{Status: rhiza.MutationCommitted}); err != nil {
 		t.Fatalf("peer confirmation: %v", err)
@@ -267,10 +289,11 @@ func TestArtifactReleaseOwnerRejectsInvalidCompactedPending(t *testing.T) {
 				}
 				return rhiza.ExecuteResponse{}, errors.New("lost execute acknowledgement")
 			}
-			if _, err := owner.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "invalid", References: []ArtifactReleaseReference{}}); err == nil {
+			pending, _ := pendingReleaseForTest(t, "w", "pages", artifactReleaseManifest{ID: "invalid", References: []ArtifactReleaseReference{}})
+			if _, err := owner.executeConfirmed(ctx, pending); err == nil {
 				t.Fatal("accepted lost execute acknowledgement")
 			}
-			pending := *owner.pending
+			pending = *owner.pending
 			data, err := json.Marshal(pending)
 			if err != nil {
 				t.Fatal(err)

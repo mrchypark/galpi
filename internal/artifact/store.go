@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"regexp"
 
 	"github.com/mrchypark/rhiza"
@@ -31,28 +32,40 @@ func (s artifactStore) append(ctx context.Context, workspace, collection, name, 
 }
 
 func (s artifactStore) appendWithMetadata(ctx context.Context, workspace, collection, name, parent, operation, action, actor string, body []byte) (string, error) {
+	return s.appendReaderWithMetadata(ctx, workspace, collection, name, parent, operation, action, actor, bytes.NewReader(body))
+}
+
+func (s artifactStore) appendReaderWithMetadata(ctx context.Context, workspace, collection, name, parent, operation, action, actor string, body io.Reader) (string, error) {
 	if s.index == nil || !validArtifactScope(workspace, collection, name) || !artifactHTTPRevision(parent) || !artifactHTTPMetadata(operation) || !artifactHTTPMetadata(action) || !artifactHTTPActor(actor) {
 		return "", errors.New("invalid artifact input")
 	}
 	product := artifactProduct(collection)
 	record := revisioncontract.RevisionRecord{Workspace: workspace, Product: product, Document: name, Parent: parent, Operation: operation, Action: action, Actor: actor}
 	check := func() (string, error) {
-		id, previous, previousBody, err := s.index.Operation(ctx, workspace, product, name, operation)
+		index, ok := s.index.(interface {
+			operationRecord(context.Context, string, string, string, string) (string, revisioncontract.RevisionRecord, error)
+		})
+		if !ok {
+			return "", errRevisionNotFound
+		}
+		id, previous, err := index.operationRecord(ctx, workspace, product, name, operation)
 		if err != nil {
 			return "", err
 		}
-		if previous.Parent != parent || previous.Actor != actor || previous.Action != record.Action || !bytes.Equal(previousBody, body) {
+		if previous.Parent != parent || previous.Actor != actor || previous.Action != record.Action {
 			return "", errRevisionConflict
 		}
 		return id, nil
 	}
-	if id, err := check(); err == nil {
-		return id, nil
+	if _, err := check(); err == nil {
+		// AppendReader compares the staged request stream with the durable body.
+		// It returns a conflict for a different payload without reading it twice here.
+		return s.index.AppendReader(ctx, record, body)
 	} else if !errors.Is(err, errRevisionNotFound) {
 		return "", err
 	}
 	// Avoid uploading a body for a parent that is already known to be stale.
-	// Append still checks the parent atomically because it can change here.
+	// AppendReader still checks the parent atomically because it can change here.
 	head, headErr := s.index.Head(ctx, workspace, product, name)
 	if headErr != nil && !errors.Is(headErr, errRevisionNotFound) {
 		return "", headErr
@@ -61,22 +74,14 @@ func (s artifactStore) appendWithMetadata(ctx context.Context, workspace, collec
 		head = ""
 	}
 	if head != parent {
-		if id, err := check(); err == nil {
-			return id, nil
+		if _, err := check(); err == nil {
+			return s.index.AppendReader(ctx, record, body)
 		} else if !errors.Is(err, errRevisionNotFound) {
 			return "", err
 		}
 		return "", errRevisionConflict
 	}
-	id, err := s.index.Append(ctx, record, body)
-	if errors.Is(err, errRevisionConflict) {
-		if prior, lookupErr := check(); lookupErr == nil {
-			return prior, nil
-		} else if !errors.Is(lookupErr, errRevisionNotFound) {
-			return "", lookupErr
-		}
-	}
-	return id, err
+	return s.index.AppendReader(ctx, record, body)
 }
 
 func (s artifactStore) operation(ctx context.Context, workspace, collection, name, operation string) (string, revisioncontract.RevisionRecord, []byte, error) {
@@ -147,11 +152,6 @@ type artifactVersion struct {
 func artifactDocuments(ctx context.Context, index *revisionStore, workspace, collection, after string, limit int) ([]string, string, error) {
 	if index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) || (after != "" && !artifactIdentifier.MatchString(after)) || limit < 1 || limit > 100 {
 		return nil, "", errors.New("invalid artifact list input")
-	}
-	index.mu.Lock()
-	defer index.mu.Unlock()
-	if err := index.ready(ctx); err != nil {
-		return nil, "", err
 	}
 	rows, err := index.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT document FROM operable_revision_head WHERE workspace=? AND product=? AND document>? ORDER BY document LIMIT ?`, Args: []any{workspace, artifactProduct(collection), after, limit + 1}, Consistency: index.index.readConsistency()})
 	if err != nil {

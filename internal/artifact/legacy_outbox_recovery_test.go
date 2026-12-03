@@ -2,6 +2,7 @@ package artifact
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/network"
 )
+
+//go:embed testdata/legacy-generation-pending.json
+var historicalGenerationPending []byte
 
 // The fixture is a pending outbox request emitted by the v0.3.0 request format.
 // It is static so future changes must preserve the original durable bytes.
@@ -53,5 +57,21 @@ func TestRecoveryOfHistoricalOutboxPendingRevision(t *testing.T) {
 	keys, err := objects.List(ctx, "pending")
 	if err != nil || len(keys) != 0 {
 		t.Fatalf("pending after recovery=%v err=%v", keys, err)
+	}
+}
+
+// Captured with the pre-refactor generation/lifecycle SQL builder. Do not
+// regenerate this fixture with the current implementation.
+func TestHistoricalGenerationPendingRequestRemainsValid(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "legacy-generation-pending.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pending pendingRevision
+	if err := json.Unmarshal(raw, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validatePendingRevision(pending); err != nil {
+		t.Fatalf("historical request fingerprint changed: %v", err)
 	}
 }

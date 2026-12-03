@@ -32,6 +32,7 @@ type blobHTTPHandler struct {
 	limit     int64
 	readLimit int64
 	slots     chan struct{}
+	cache     *blobCache
 }
 
 type blobStore interface {
@@ -41,7 +42,10 @@ type blobStore interface {
 
 // newBlobHTTPHandler serves immutable raw blobs. It stores each workspace below
 // a blob namespace that is separate from revision object namespaces.
-func newBlobHTTPHandler(objects revisionObjects) (http.Handler, error) {
+func newBlobHTTPHandler(objects revisionObjects) (interface {
+	http.Handler
+	io.Closer
+}, error) {
 	if objects == nil {
 		return nil, errors.New("blob object store is required")
 	}
@@ -56,7 +60,19 @@ func newBlobHTTPHandler(objects revisionObjects) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &blobHTTPHandler{store: store, limit: limit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency)}, nil
+	cache, err := newBlobCacheFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return &blobHTTPHandler{store: store, limit: limit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency), cache: cache}, nil
+}
+
+// Close removes this process's private verified blob cache.
+func (h *blobHTTPHandler) Close() error {
+	if h.cache == nil {
+		return nil
+	}
+	return h.cache.Close()
 }
 
 func (h *blobHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -191,33 +207,48 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 		http.Error(w, "invalid blob request", http.StatusBadRequest)
 		return
 	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	case <-r.Context().Done():
-		return
-	}
-	file, _, err := h.verifiedBlob(r.Context(), workspace, hash)
+	lease, err := h.cachedBlob(r.Context(), workspace, hash)
 	if err != nil {
 		blobStoreError(w, err)
 		return
 	}
-	defer func() {
-		_ = file.Close()
-		_ = os.Remove(file.Name())
-	}()
+	defer lease.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("ETag", `"`+hash+`"`)
-	http.ServeContent(w, r, hash, time.Time{}, file)
+	http.ServeContent(w, r, hash, time.Time{}, lease.file)
+}
+
+func (h *blobHTTPHandler) cachedBlob(ctx context.Context, workspace, hash string) (*blobCacheLease, error) {
+	load := func(ctx context.Context, dir string) (*os.File, int64, error) {
+		select {
+		case h.slots <- struct{}{}:
+			defer func() { <-h.slots }()
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+		return h.verifiedBlobIn(ctx, workspace, hash, dir)
+	}
+	if h.cache == nil {
+		file, _, err := load(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		return newTransientBlobCacheLease(file), nil
+	}
+	return h.cache.acquire(ctx, workspace+"/"+hash, load)
 }
 
 func (h *blobHTTPHandler) verifiedBlob(ctx context.Context, workspace, hash string) (*os.File, int64, error) {
+	return h.verifiedBlobIn(ctx, workspace, hash, "")
+}
+
+func (h *blobHTTPHandler) verifiedBlobIn(ctx context.Context, workspace, hash, dir string) (*os.File, int64, error) {
 	r, err := h.store.open(ctx, workspace, hash)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer r.Close()
-	file, err := os.CreateTemp("", "galpi-blob-*")
+	file, err := os.CreateTemp(dir, "galpi-blob-*")
 	if err != nil {
 		return nil, 0, err
 	}
