@@ -28,7 +28,7 @@ API root:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `PUT` | `/artifacts/{name}` | Write an artifact revision using a JSON request. |
+| `PUT` | `/artifacts/{name}` | Write JSON metadata and a binary body as multipart/form-data. |
 | `GET` | `/artifacts`, `/artifacts/{name}/head`, `/artifacts/{name}/versions` | List artifacts or read revision metadata. |
 | `GET` | `/artifacts/{name}/revisions/{revision}` | Read an artifact body. |
 | `POST` / `GET` | `/releases`, `/releases/{id}` | Create, list, or read immutable releases. |
@@ -97,12 +97,14 @@ Run the isolated storage recovery contract with:
 The contract exercises S3, GCS, and Azure emulators through their storage
 adapters. It checks recovery of bodies, releases, activation generation,
 rollback history, idempotent retries, and later writes. It does not establish
-parity with cloud services or recovery from a process killed during a write.
+parity with production cloud services. The harness also runs three-voter
+quorum/failover checks and a separate S3 SIGKILL recovery scenario.
 
 ## Release
 
-Push a `vMAJOR.MINOR.PATCH` tag for a commit already included in `main`. After its tests
-and builds succeed, the release workflow builds `linux/amd64` and
+Push a `vMAJOR.MINOR.PATCH` tag only after the exact commit has passed the `main`
+push CI workflow, including all three storage providers. The release workflow
+checks that result before it builds `linux/amd64` and
 `linux/arm64`, pushes `ghcr.io/mrchypark/galpi:vMAJOR.MINOR.PATCH`, and creates
 a GitHub Release. It does not publish a `latest` tag or support prereleases.
 
@@ -110,14 +112,14 @@ For example, tag the current clean commit and push the tag:
 
 ```sh
 git status --short
-git tag -a v0.3.1 -m "Release v0.3.1"
-git push origin v0.3.1
+git tag -a v0.4.0 -m "Release v0.4.0"
+git push origin v0.4.0
 ```
 
 Pull the release image with:
 
 ```sh
-docker pull ghcr.io/mrchypark/galpi:v0.3.1
+docker pull ghcr.io/mrchypark/galpi:v0.4.0
 ```
 
 Configure package visibility in GitHub Packages. The release workflow does not
@@ -130,4 +132,5 @@ make the package public.
 - `deploy/dev/galpi.Dockerfile`: container build.
 - `deploy/charts/galpi`: Helm deployment chart.
 - `docs/artifact-service.md`: detailed service and recovery documentation.
+- `docs/performance-0.4.0.md`: allocation measurements and benchmark scope.
 - `scripts/rhiza-cloud-contract.sh`: isolated multi-provider recovery check.

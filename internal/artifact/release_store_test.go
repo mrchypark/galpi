@@ -76,9 +76,13 @@ func TestArtifactReleaseStoreRhizaActivationRetryRollbackAndABA(t *testing.T) {
 	if _, err := store.ActivateRelease(ctx, "w", "pages", "r2", a1.Generation, "stale-after-aba"); !errors.Is(err, errRevisionConflict) {
 		t.Fatalf("ABA activation accepted: %v", err)
 	}
-	key := revisionHash([]byte(artifactReleaseRequestID("activate", "w", "pages", "stale-after-aba")))
-	if _, found, err := journalReceipt(ctx, store.index, artifactReleasePendingKind, key); err != nil || !found {
-		t.Fatalf("stale CAS was not durably resolved: found=%v err=%v", found, err)
+	digest, err := releaseRequestDigest(releaseRequestIntent{Kind: releaseRequestKindActivate, Workspace: "w", Collection: "pages", BusinessID: "stale-after-aba", ReleaseID: "r2", ExpectedGeneration: a1.Generation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT intent_digest,outcome FROM galpi_release_request WHERE kind=? AND workspace=? AND collection=? AND business_id=?`, Args: []any{releaseRequestKindActivate, "w", "pages", "stale-after-aba"}, Consistency: store.index.readConsistency()})
+	if err != nil || len(rows.Rows) != 1 || len(rows.Rows[0]) != 2 || rows.Rows[0][0] != digest || rows.Rows[0][1] != releaseRequestConflict {
+		t.Fatalf("stale CAS ledger=%+v err=%v", rows.Rows, err)
 	}
 	if _, err := store.ActivateRelease(ctx, "w", "pages", "r2", a1.Generation, "stale-after-aba"); !errors.Is(err, errRevisionConflict) {
 		t.Fatalf("stale CAS retry accepted: %v", err)
@@ -90,6 +94,124 @@ func TestArtifactReleaseStoreRhizaActivationRetryRollbackAndABA(t *testing.T) {
 	history, err := store.ActivationHistory(ctx, "w", "pages")
 	if err != nil || len(history) != 3 || history[2] != rollback {
 		t.Fatalf("history: %+v %v", history, err)
+	}
+	for _, kind := range []string{artifactReleasePendingKind, artifactReleaseResolvedKind} {
+		keys, err := objects.List(ctx, kind)
+		if err != nil || len(keys) != 0 {
+			t.Fatalf("new release write journal %s=%v err=%v", kind, keys, err)
+		}
+	}
+}
+
+func TestArtifactReleaseLedgerKeepsNoOpConflictAfterLaterStateChanges(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	index, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := newArtifactReleaseStore(ctx, artifactStore{index: index}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateRelease(ctx, "w", "pages", "later", 0, "later-operation"); !errors.Is(err, errRevisionConflict) {
+		t.Fatalf("missing release activation=%v", err)
+	}
+	if _, err := store.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "later", References: []ArtifactReleaseReference{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActivateRelease(ctx, "w", "pages", "later", 0, "later-operation"); !errors.Is(err, errRevisionConflict) {
+		t.Fatalf("replayed no-op became successful: %v", err)
+	}
+}
+
+func TestArtifactReleaseLedgerChangedIntentUsesConflictWithoutReceiptFingerprint(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	index, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := newArtifactReleaseStore(ctx, artifactStore{index: index}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two"} {
+		if _, err := store.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: id, References: []ArtifactReleaseReference{}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := store.ActivateRelease(ctx, "w", "pages", "one", 0, "same-operation")
+	if err != nil || first.Generation != 1 {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+	if _, err := store.ActivateRelease(ctx, "w", "pages", "two", 0, "same-operation"); !errors.Is(err, errRevisionConflict) {
+		t.Fatalf("changed intent=%v", err)
+	}
+}
+
+func TestArtifactReleaseLedgerReturnsSameActivationAcrossNodeAndRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "rhiza")
+	db, err := openRhizaStore(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := &revisionTestObjects{objects: map[string][]byte{}}
+	firstIndex, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := newArtifactReleaseStore(ctx, artifactStore{index: firstIndex}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "r1", References: []ArtifactReleaseReference{}}); err != nil {
+		t.Fatal(err)
+	}
+	secondIndex, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := newArtifactReleaseStore(ctx, artifactStore{index: secondIndex}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := first.ActivateRelease(ctx, "w", "pages", "r1", 0, "cross-node")
+	if err != nil || want.Generation != 1 {
+		t.Fatalf("first activation=%+v err=%v", want, err)
+	}
+	if got, err := second.ActivateRelease(ctx, "w", "pages", "r1", 0, "cross-node"); err != nil || got != want {
+		t.Fatalf("second activation=%+v want=%+v err=%v", got, want, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = openRhizaStore(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	restartedIndex, err := newRevisionStore(ctx, db, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := newArtifactReleaseStore(ctx, artifactStore{index: restartedIndex}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := restarted.ActivateRelease(ctx, "w", "pages", "r1", 0, "cross-node"); err != nil || got != want {
+		t.Fatalf("restart activation=%+v want=%+v err=%v", got, want, err)
 	}
 }
 
@@ -184,9 +306,6 @@ func TestArtifactReleaseStoreRequiresConfirmedResolveAfterExecuteError(t *testin
 	if _, err := store.ActivateRelease(ctx, "w", "pages", "r1", 0, "after-error"); err == nil {
 		t.Fatal("unconfirmed mutation was accepted")
 	}
-	if _, err := store.ActiveRelease(ctx, "w", "pages"); err == nil {
-		t.Fatal("read accepted query-visible unconfirmed activation")
-	}
 	store.execute = actualExecute
 	store.resolve = func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error) {
 		return rhiza.ResolveExecuteResult{State: network.ResolveExecuteRetained, Durability: network.ResolveExecuteDurabilityConfirmed, Receipt: &rhiza.MutationReceipt{Status: rhiza.MutationCommitted}}, nil
@@ -266,8 +385,8 @@ func TestArtifactReleaseRecoversUnacknowledgedActivationAfterRestart(t *testing.
 		}
 		return result, errors.New("acknowledgement lost")
 	}
-	if _, err := store.ActivateRelease(ctx, "w", "pages", "r1", 0, "activation"); err == nil {
-		t.Fatal("accepted uncertain activation")
+	if activation, err := store.ActivateRelease(ctx, "w", "pages", "r1", 0, "activation"); err != nil || activation.Generation != 1 {
+		t.Fatalf("confirm lost acknowledgement activation=%+v err=%v", activation, err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

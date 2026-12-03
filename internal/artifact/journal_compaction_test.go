@@ -233,7 +233,7 @@ func onlyDowngradeFenceKeys(keys []string) bool {
 		return false
 	}
 	for _, key := range keys {
-		if key != journalFenceKey && key != bodyKeyFenceKey {
+		if key != journalFenceKey && key != bodyKeyFenceKey && key != releaseLedgerFenceKey {
 			return false
 		}
 	}
@@ -285,7 +285,7 @@ func TestJournalRecoveryAfterReceiptBeforeFence(t *testing.T) {
 					t.Fatal(err)
 				}
 				manifest := artifactReleaseManifest{ID: "fence", References: []ArtifactReleaseReference{}}
-				if _, err := r.CreateRelease(ctx, "w", "c", manifest); err == nil {
+				if _, err := createLegacyReleaseForTest(t, ctx, r, "w", "c", manifest); err == nil {
 					t.Fatal("expected fence failure")
 				}
 				idx, err = newRevisionStore(ctx, db, o)

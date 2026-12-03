@@ -28,6 +28,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Check release CI gate
+        run: sh scripts/release-ci-check-test.sh
+
       - name: Test
         env:
           GOTOOLCHAIN: local

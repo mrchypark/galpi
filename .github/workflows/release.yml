@@ -6,6 +6,7 @@ on:
       - 'v*'
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
@@ -35,17 +36,10 @@ jobs:
             echo "Expected a stable version tag such as v0.1.0" >&2
             exit 1
           fi
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          source_sha=$(git rev-parse "$TAG^{}")
+          git merge-base --is-ancestor "$source_sha" refs/remotes/origin/main
+          ./scripts/release-ci-check.sh "$REPOSITORY" "$source_sha"
           echo "image=ghcr.io/${REPOSITORY,,}:${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Test
-        run: |
-          docker run --rm \
-            -e CGO_ENABLED=0 -e GOTOOLCHAIN=local -e GOFLAGS=-mod=readonly \
-            -v "$GITHUB_WORKSPACE:/src" -w /src \
-            --entrypoint go \
-            docker.io/library/golang@sha256:2cd7e1ebf475c6208122d2b9cefc638d98fcc8dfd8554c8872c9dd0c21f4ac61 \
-            test ./...
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1

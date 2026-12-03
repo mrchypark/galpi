@@ -41,14 +41,19 @@ const (
 
 // rhizaStore is the artifact store backed by an embedded Rhiza node.
 type rhizaStore struct {
-	db                *rhiza.DB
-	dir               string
-	nodeID            string
-	local             bool
-	durability        rhiza.ObjectStoreDurability
-	journalFenceMu    sync.Mutex
-	journalFenceReady bool
-	bodyKeyFenceReady bool
+	db                      *rhiza.DB
+	dir                     string
+	nodeID                  string
+	local                   bool
+	reconfiguration         bool
+	durability              rhiza.ObjectStoreDurability
+	journalFenceMu          sync.Mutex
+	journalFenceReady       bool
+	bodyKeyFenceReady       bool
+	releaseLedgerFenceReady bool
+	referenceAuditMu        sync.Mutex
+	referenceAuditValid     bool
+	referenceAuditEpoch     int64
 }
 
 func (s *rhizaStore) usableResolution(result rhiza.ResolveExecuteResult) bool {
@@ -133,11 +138,12 @@ func openRhizaConfiguredWithMigrations(ctx context.Context, config rhiza.Config,
 		nodeID = rhizaNodeID
 	}
 	store := &rhizaStore{
-		db:         db,
-		dir:        config.DataDir,
-		nodeID:     nodeID,
-		local:      config.Local,
-		durability: config.ObjStoreDurability,
+		db:              db,
+		dir:             config.DataDir,
+		nodeID:          nodeID,
+		local:           config.Local,
+		durability:      config.ObjStoreDurability,
+		reconfiguration: config.EnableReconfiguration,
 	}
 	if err := store.waitReady(ctx); err != nil {
 		_ = store.Close()

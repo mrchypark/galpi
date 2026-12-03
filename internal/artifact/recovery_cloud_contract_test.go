@@ -155,6 +155,9 @@ func TestArtifactRecoveryCloudContract(t *testing.T) {
 				}
 				return result, errors.New("simulated lost acknowledgement")
 			}
+			release.resolve = func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error) {
+				return rhiza.ResolveExecuteResult{}, errors.New("simulated confirmation unavailable")
+			}
 			if _, err := release.ActivateRelease(ctx, "w", "pages", "r2", 3, "lost-ack"); err == nil {
 				t.Fatal("accepted an activation without acknowledgement")
 			}

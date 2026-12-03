@@ -47,6 +47,12 @@ func TestRhizaHAConfigFromEnv(t *testing.T) {
 	if err := validateArtifactRuntimeConfig(cfg, prefix); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("RHIZA_ENABLE_RECONFIGURATION", "true")
+	managed, _, err := revisionRuntimeConfig()
+	if err != nil || !managed.EnableReconfiguration {
+		t.Fatalf("reconfiguration setting was lost: %v", err)
+	}
+	t.Setenv("RHIZA_ENABLE_RECONFIGURATION", "false")
 	t.Setenv("RHIZA_OBJSTORE_DURABILITY", "before-ack")
 	strict, _, err := revisionRuntimeConfig()
 	if err != nil || strict.ObjStoreDurability != rhiza.ObjectStoreDurabilityBeforeAck {

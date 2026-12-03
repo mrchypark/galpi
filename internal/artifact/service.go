@@ -13,6 +13,10 @@ import (
 )
 
 func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhizaStore) (http.Handler, *artifactReleaseStore, error) {
+	uploadLimits, err := revisionUploadRuntimeLimitsFromEnv()
+	if err != nil {
+		return nil, nil, err
+	}
 	if idx == nil {
 		return nil, nil, errors.New("revision index is required")
 	}
@@ -40,18 +44,18 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 		}
 		return ArtifactReleaseView{ID: x.ID, Workspace: x.Workspace, Collection: x.Collection, References: refs}
 	}
-	return newArtifactHTTPHandlerWithLimit(ArtifactHTTPCallbacks{
-		WriteArtifact: func(ctx context.Context, ws, col, name string, in ArtifactWrite) (string, error) {
-			id, e := artifacts.appendWithMetadata(ctx, ws, col, name, in.Parent, in.Operation, in.Action, in.Actor, in.Body)
+	return newArtifactHTTPHandlerWithRuntimeLimits(ArtifactHTTPCallbacks{
+		WriteArtifact: func(ctx context.Context, ws, col, name string, in ArtifactWrite, body io.Reader) (string, error) {
+			id, e := artifacts.appendReaderWithMetadata(ctx, ws, col, name, in.Parent, in.Operation, in.Action, in.Actor, body)
 			return id, translate(e)
 		},
 		ReadArtifact: func(ctx context.Context, ws, col, name, id string) (ArtifactBody, error) {
-			record, body, e := artifacts.read(ctx, ws, col, name, id)
-			return ArtifactBody{Revision: id, Record: record, Body: body}, translate(e)
+			record, body, size, e := idx.OpenRevision(ctx, ws, artifactProduct(col), name, id)
+			return ArtifactBody{Revision: id, Record: record, Body: body, Size: size}, translate(e)
 		},
 		OperationArtifact: func(ctx context.Context, ws, col, name, operation string) (ArtifactBody, error) {
-			id, record, body, e := artifacts.operation(ctx, ws, col, name, operation)
-			return ArtifactBody{Revision: id, Record: record, Body: body}, translate(e)
+			id, record, body, size, e := idx.OpenOperation(ctx, ws, artifactProduct(col), name, operation)
+			return ArtifactBody{Revision: id, Record: record, Body: body, Size: size}, translate(e)
 		},
 		ArtifactHead: func(ctx context.Context, ws, col, name string) (string, error) {
 			id, e := artifacts.head(ctx, ws, col, name)
@@ -130,7 +134,7 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 			}
 			return out, nil
 		},
-	}, idx.revisionBodyLimit()), releases, nil
+	}, idx.revisionBodyLimit(), uploadLimits), releases, nil
 }
 
 var errArtifactListCursor = errors.New("invalid artifact list cursor")
