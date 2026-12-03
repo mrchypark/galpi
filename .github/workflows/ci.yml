@@ -52,6 +52,9 @@ jobs:
       - name: Check HA scheduling and disruption budget
         run: sh deploy/charts/galpi/tests/ha-render.sh
 
+      - name: Check optional Drive body storage
+        run: sh deploy/charts/galpi/tests/drive-render.sh
+
       - name: Render enabled chart
         run: >-
           helm template galpi deploy/charts/galpi

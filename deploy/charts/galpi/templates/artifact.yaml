@@ -4,6 +4,12 @@
 {{- if not (ne (empty $objectConfigMap) (empty $objectSecret)) }}
 {{- fail "exactly one of artifact.objectConfigMap or artifact.objectSecret must be nonempty when enabled" }}
 {{- end }}
+{{- $drive := .Values.artifact.drive | default dict }}
+{{- $driveConfigSecret := $drive.configSecret | default "" }}
+{{- $driveAuthSecret := $drive.authSecret | default "" }}
+{{- if not (eq (empty $driveConfigSecret) (empty $driveAuthSecret)) }}
+{{- fail "artifact.drive.configSecret and artifact.drive.authSecret must both be nonempty when Drive is enabled" }}
+{{- end }}
 {{- $rhiza := .Values.rhiza | default dict }}
 {{- $rhizaCluster := $rhiza.cluster | default dict }}
 {{- if $rhizaCluster.enabled }}
@@ -100,6 +106,10 @@ spec:
               value: /etc/artifact/rhiza/object-store.json
             - name: ARTIFACT_OBJECT_PREFIX
               value: {{ .Values.artifact.objectPrefix | quote }}
+            {{- if $driveConfigSecret }}
+            - name: ARTIFACT_DRIVE_CONFIG
+              value: /etc/artifact/drive/drive.json
+            {{- end }}
             - name: RHIZA_OBJSTORE_DURABILITY
               value: {{ .Values.artifact.durability | default "async" | quote }}
             - name: ARTIFACT_GC_INTERVAL
@@ -180,6 +190,14 @@ spec:
             - name: rhiza-object-config
               mountPath: /etc/artifact/rhiza
               readOnly: true
+            {{- if $driveConfigSecret }}
+            - name: drive-config
+              mountPath: /etc/artifact/drive
+              readOnly: true
+            - name: drive-auth
+              mountPath: /etc/artifact/goauthy
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             {{- if .Values.artifact.caConfigMap }}
@@ -204,6 +222,17 @@ spec:
             items:
               - key: {{ .Values.artifact.objectConfigKey }}
                 path: object-store.json
+        {{- if $driveConfigSecret }}
+        - name: drive-config
+          secret:
+            secretName: {{ $driveConfigSecret }}
+            items:
+              - key: {{ $drive.configKey }}
+                path: drive.json
+        - name: drive-auth
+          secret:
+            secretName: {{ $driveAuthSecret }}
+        {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.artifact.tempStorageSize | quote }}
@@ -304,6 +333,10 @@ spec:
               value: /etc/artifact/rhiza/object-store.json
             - name: ARTIFACT_OBJECT_PREFIX
               value: {{ .Values.artifact.objectPrefix | quote }}
+            {{- if $driveConfigSecret }}
+            - name: ARTIFACT_DRIVE_CONFIG
+              value: /etc/artifact/drive/drive.json
+            {{- end }}
             - name: RHIZA_OBJSTORE_DURABILITY
               value: {{ .Values.artifact.durability | default "async" | quote }}
             - name: ARTIFACT_GC_INTERVAL
@@ -354,6 +387,14 @@ spec:
             - name: rhiza-object-config
               mountPath: /etc/artifact/rhiza
               readOnly: true
+            {{- if $driveConfigSecret }}
+            - name: drive-config
+              mountPath: /etc/artifact/drive
+              readOnly: true
+            - name: drive-auth
+              mountPath: /etc/artifact/goauthy
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
             {{- if .Values.artifact.caConfigMap }}
@@ -380,6 +421,17 @@ spec:
             items:
               - key: {{ .Values.artifact.objectConfigKey }}
                 path: object-store.json
+        {{- if $driveConfigSecret }}
+        - name: drive-config
+          secret:
+            secretName: {{ $driveConfigSecret }}
+            items:
+              - key: {{ $drive.configKey }}
+                path: drive.json
+        - name: drive-auth
+          secret:
+            secretName: {{ $driveAuthSecret }}
+        {{- end }}
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.artifact.tempStorageSize | quote }}

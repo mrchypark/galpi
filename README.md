@@ -55,6 +55,13 @@ S3, GCS, and Azure storage implementations. Keep `ARTIFACT_OBJECT_PREFIX`
 separate from the Rhiza archive prefix. The prefix also contains recovery
 records. Do not remove those records independently.
 
+Galpi can instead store immutable artifact revision and blob bodies in Google
+Drive. The Rhiza archive and `ARTIFACT_OBJECT_PREFIX` remain the source for
+metadata, journals, cleanup safety, and permanent Drive ID mappings. Configure
+this optional backend with `ARTIFACT_DRIVE_CONFIG`; see
+[Google Drive bodies](docs/google-drive.md). The public Galpi API remains
+unauthenticated.
+
 Automatic cleanup and its recovery limits are described in
 [Automatic cleanup and recovery limits](docs/automatic-cleanup.md).
 
@@ -115,14 +122,14 @@ For example, tag the current clean commit and push the tag:
 
 ```sh
 git status --short
-git tag -a v0.4.0 -m "Release v0.4.0"
-git push origin v0.4.0
+git tag -a v0.5.0 -m "Release v0.5.0"
+git push origin v0.5.0
 ```
 
 Pull the release image with:
 
 ```sh
-docker pull ghcr.io/mrchypark/galpi:v0.4.0
+docker pull ghcr.io/mrchypark/galpi:v0.5.0
 ```
 
 Configure package visibility in GitHub Packages. The release workflow does not
