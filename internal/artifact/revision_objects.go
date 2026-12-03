@@ -104,11 +104,6 @@ func revisionBodyGeneration(key string) (int64, bool) {
 	return generation, err == nil && generation >= 0
 }
 
-func validLegacyRevisionBodyKey(key string) bool {
-	middle, hash, ok := strings.Cut(strings.TrimPrefix(key, "body/"), "/")
-	return strings.HasPrefix(key, "body/") && ok && validRevisionHash(middle) && validRevisionHash(hash)
-}
-
 func validLifecycleRevisionBodyKey(key string) bool {
 	return (strings.HasPrefix(key, "body/") || strings.HasPrefix(key, "enroute/v1/") || strings.HasPrefix(key, "enroute/v2/")) && validRevisionStoredKey(key)
 }

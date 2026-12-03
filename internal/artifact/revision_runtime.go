@@ -38,18 +38,6 @@ func revisionRuntimeConfig() (rhiza.Config, string, error) {
 	return cfg, prefix, nil
 }
 
-func initializeRevisionIndexForHandoff(ctx context.Context) error {
-	cfg, _, err := revisionRuntimeConfig()
-	if err != nil {
-		return err
-	}
-	db, err := rhiza.Open(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("open application Rhiza for revision handoff: %w", err)
-	}
-	return db.Close()
-}
-
 func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Config, contentPrefix string) (*revisionStore, io.Closer, error) {
 	if store == nil || store.db == nil {
 		return nil, nil, errors.New("revision storage requires the application's open Rhiza store")
@@ -77,14 +65,6 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 	}
 	index.bodyLimit = limit
 	return index, closer, nil
-}
-
-type revisionCloser func() error
-
-func (f revisionCloser) Close() error { return f() }
-
-func newRevisionObjects(ctx context.Context, cfg rhiza.Config, prefix string) (revisionObjects, io.Closer, error) {
-	return newRevisionObjectsWithLimit(ctx, cfg, prefix, revisionObjectLimit)
 }
 
 func newRevisionObjectsWithLimit(ctx context.Context, cfg rhiza.Config, prefix string, limit int64) (revisionObjects, io.Closer, error) {
