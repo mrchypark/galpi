@@ -18,6 +18,10 @@ esac
 cd "$(dirname "$0")/.."
 . ./scripts/rhiza-cloud-contract-lib.sh
 if [ -n "$performance_output" ]; then
+  if [ -L "$performance_output" ]; then
+    printf 'performance output must not be a symbolic link: %s\n' "$performance_output" >&2
+    exit 1
+  fi
   if [ -e "$performance_output" ] && [ -n "$(find "$performance_output" -mindepth 1 -print -quit)" ]; then
     printf 'performance output directory is not empty: %s\n' "$performance_output" >&2
     exit 1
@@ -153,6 +157,9 @@ if [ -n "$performance_output" ]; then
   cat "$metadata"
   docker --context "$docker_context" cp "$tmp/artifact-contract.test" "$runner_id:/tmp/artifact-contract.test"
   docker --context "$docker_context" start "$runner_id" >/dev/null
+  actual_ports=$(docker --context "$docker_context" inspect --format '{{range $port, $bindings := .NetworkSettings.Ports}}{{range $bindings}}{{printf "%s=%s:%s\n" $port .HostIp .HostPort}}{{end}}{{end}}' "$runner_id")
+  rhiza_assert_no_actual_published_ports "$actual_ports"
+  docker --context "$docker_context" inspect --format 'started_runner={{.Id}} ports={{json .NetworkSettings.Ports}}' "$runner_id" >>"$metadata"
   negative_log="$evidence_dir/artifact-api-performance-missing-endpoints.log"
   if docker --context "$docker_context" exec -e ARTIFACT_TEST_CLOUD_CONTRACT=1 -e ARTIFACT_TEST_API_PERFORMANCE=1 "$runner_id" /tmp/artifact-contract.test -test.run '^TestArtifactAPIPerformance$' -test.v >"$negative_log" 2>&1; then
     printf 'API performance missing endpoint check unexpectedly passed\n' >&2

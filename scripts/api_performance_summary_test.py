@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -33,6 +35,23 @@ class APIPerformanceSummaryTest(unittest.TestCase):
         (directory / "metadata.json").write_text(json.dumps(metadata()))
         (directory / "samples.jsonl").write_text("\n".join(json.dumps(row) for row in rows) + "\n")
         return tempdir, directory
+
+    def test_harness_rejects_symlink_output_before_overwriting_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            existing = root / "existing"
+            existing.mkdir()
+            evidence = existing / "artifact-api-performance-environment.log"
+            evidence.write_text("preserve-existing-evidence")
+            output = root / "output"
+            output.symlink_to(existing, target_is_directory=True)
+            script = Path(__file__).with_name("rhiza-cloud-contract.sh")
+            env = dict(os.environ, ARTIFACT_TEST_DOCKER_CONTEXT="galpi-output-guard-nonexistent-context", ARTIFACT_TEST_GOARCH="")
+            result = subprocess.run(["sh", str(script), "--performance", str(output)], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must not be a symbolic link", result.stdout)
+            self.assertEqual(evidence.read_text(), "preserve-existing-evidence")
+            self.assertEqual(sorted(p.name for p in existing.iterdir()), [evidence.name])
 
     def test_writes_stats_and_report(self):
         tempdir, directory = self.write_evidence(samples())
