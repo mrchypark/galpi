@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/mrchypark/rhiza"
 )
+
+func newRevisionObjects(ctx context.Context, cfg rhiza.Config, prefix string) (revisionObjects, io.Closer, error) {
+	return newRevisionObjectsWithLimit(ctx, cfg, prefix, revisionObjectLimit)
+}
 
 type revisionTestObjects struct {
 	mu      sync.Mutex

@@ -110,14 +110,14 @@ For example, tag the current clean commit and push the tag:
 
 ```sh
 git status --short
-git tag -a v0.3.0 -m "Release v0.3.0"
-git push origin v0.3.0
+git tag -a v0.3.1 -m "Release v0.3.1"
+git push origin v0.3.1
 ```
 
 Pull the release image with:
 
 ```sh
-docker pull ghcr.io/mrchypark/galpi:v0.3.0
+docker pull ghcr.io/mrchypark/galpi:v0.3.1
 ```
 
 Configure package visibility in GitHub Packages. The release workflow does not
