@@ -136,4 +136,5 @@ make the package public.
 - `deploy/charts/galpi`: Helm deployment chart.
 - `docs/artifact-service.md`: detailed service and recovery documentation.
 - `docs/performance-0.4.0.md`: allocation measurements and benchmark scope.
+- `docs/api-performance.md`: full HTTP, HA Rhiza, and three-provider performance CI.
 - `scripts/rhiza-cloud-contract.sh`: isolated multi-provider recovery check.
