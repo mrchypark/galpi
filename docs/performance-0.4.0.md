@@ -77,3 +77,6 @@ Run it manually from `main` with:
 ```sh
 gh workflow run performance.yml --ref main
 ```
+
+The Performance workflow also measures the [full API with HA Rhiza and all three
+object-storage adapters](api-performance.md) in its separate `api-storage` job.

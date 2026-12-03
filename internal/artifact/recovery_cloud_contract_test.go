@@ -26,13 +26,18 @@ import (
 	"google.golang.org/api/option"
 )
 
-// TestArtifactCloudProxy exposes the isolated GCS and Azure emulators on loopback.
-// The recovery contract reaches them through this bridge from the S3 container.
+// TestArtifactCloudProxy exposes isolated emulators on loopback.
+// The contract runner reaches them through this bridge.
 func TestArtifactCloudProxy(t *testing.T) {
 	if os.Getenv("ARTIFACT_TEST_CLOUD_PROXY") != "1" {
 		t.Skip("emulator proxy helper")
 	}
-	for _, pair := range [][2]string{{"4588", os.Getenv("ARTIFACT_TEST_GCS_IP")}, {"4577", os.Getenv("ARTIFACT_TEST_AZURE_IP")}} {
+	pairs := [][2]string{{"4588", os.Getenv("ARTIFACT_TEST_GCS_IP")}, {"4577", os.Getenv("ARTIFACT_TEST_AZURE_IP")}}
+	if s3IP := os.Getenv("ARTIFACT_TEST_S3_IP"); s3IP != "" {
+		pairs = append(pairs, [2]string{"4566", s3IP})
+	}
+	for _, pair := range pairs {
+		pair := pair
 		ip := net.ParseIP(pair[1])
 		if ip == nil || !ip.IsPrivate() {
 			t.Fatalf("invalid internal emulator address %q", pair[1])
