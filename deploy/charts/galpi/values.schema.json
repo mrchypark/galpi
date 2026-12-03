@@ -16,7 +16,7 @@
     },
     "artifact": {
       "type": "object",
-      "required": ["port", "rhizaDir", "objectConfigMap", "objectSecret", "objectConfigKey", "objectPrefix", "caConfigMap"],
+      "required": ["port", "rhizaDir", "objectConfigMap", "objectSecret", "objectConfigKey", "objectPrefix", "caConfigMap", "drive"],
       "properties": {
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "tempStorageSize": {"type": "string", "minLength": 1},
@@ -38,7 +38,30 @@
         "objectSecret": {"type": "string"},
         "objectConfigKey": {"type": "string", "minLength": 1},
         "objectPrefix": {"type": "string"},
-        "caConfigMap": {"type": "string"}
+        "caConfigMap": {"type": "string"},
+        "drive": {
+          "type": "object",
+          "required": ["configSecret", "configKey", "authSecret"],
+          "properties": {
+            "configSecret": {"type": "string"},
+            "configKey": {"type": "string", "minLength": 1},
+            "authSecret": {"type": "string"}
+          },
+          "allOf": [{
+            "if": {
+              "anyOf": [
+                {"properties": {"configSecret": {"minLength": 1}}},
+                {"properties": {"authSecret": {"minLength": 1}}}
+              ]
+            },
+            "then": {
+              "properties": {
+                "configSecret": {"minLength": 1},
+                "authSecret": {"minLength": 1}
+              }
+            }
+          }]
+        }
       }
     },
     "startupProbe": {
