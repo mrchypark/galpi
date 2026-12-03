@@ -44,6 +44,13 @@ successive generation advances are spaced by at least ten minutes of
 object-store time. Each scheduler restart uses a new pacing identity, so a
 restored counter cannot reuse an older, already-mature pacing record.
 
+At startup, Galpi can resolve some pending revisions from another node when
+Rhiza confirms their outcome or a collection marker exists. An unresolved
+intent from a permanently removed peer may remain when Rhiza reports its
+outcome as unknown or expired and no collection marker exists. The internal
+retired-peer recovery method is not connected to an operational trigger.
+Do not assume these intents are automatically recovered after node removal.
+
 Before upgrading, stop any older collector that can delete generation bodies.
 For whole-generation disaster recovery, fence the old writers and resolve
 their in-flight requests before restoring Rhiza. A timeout alone does not prove
