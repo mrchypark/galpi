@@ -106,7 +106,10 @@ Push a `vMAJOR.MINOR.PATCH` tag only after the exact commit has passed the `main
 push CI workflow, including all three storage providers. The release workflow
 checks that result before it builds `linux/amd64` and
 `linux/arm64`, pushes `ghcr.io/mrchypark/galpi:vMAJOR.MINOR.PATCH`, and creates
-a GitHub Release. It does not publish a `latest` tag or support prereleases.
+a GitHub Release. To retry publication without moving an existing tag, run
+`gh workflow run release.yml --ref main -f tag=vMAJOR.MINOR.PATCH`. The retry
+uses the same ancestry and exact-commit CI checks. It does not publish a `latest`
+tag or support prereleases.
 
 For example, tag the current clean commit and push the tag:
 
