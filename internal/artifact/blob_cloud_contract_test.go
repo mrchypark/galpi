@@ -20,6 +20,12 @@ import (
 	"github.com/mrchypark/rhiza"
 )
 
+type unavailableBlobReads struct{ blobStore }
+
+func (unavailableBlobReads) open(context.Context, string, string) (io.ReadCloser, error) {
+	return nil, fmt.Errorf("object-store read unavailable after cache fill")
+}
+
 // TestBlobHTTPCloudContract uses the isolated Floci provider endpoints through
 // the production S3, GCS, and Azure adapters.
 func TestBlobHTTPCloudContract(t *testing.T) {
@@ -57,10 +63,12 @@ func TestBlobHTTPCloudContract(t *testing.T) {
 				t.Cleanup(func() { _ = closer.Close() })
 			}
 			t.Setenv("ARTIFACT_BLOB_MAX_BYTES", "1048576")
+			t.Setenv("ARTIFACT_BLOB_CACHE_BYTES", "1048576")
 			h, err := newBlobHTTPHandler(objects)
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = h.Close() })
 			body := bytes.Repeat([]byte("blob-contract-"), 4096)
 			post := func() *httptest.ResponseRecorder {
 				w := httptest.NewRecorder()
@@ -81,6 +89,19 @@ func TestBlobHTTPCloudContract(t *testing.T) {
 			h.ServeHTTP(w, r)
 			if w.Code != http.StatusPartialContent || !bytes.Equal(w.Body.Bytes(), body[7:20]) {
 				t.Fatalf("range status=%d body length=%d", w.Code, w.Body.Len())
+			}
+			// The first fetch used the real SDK. A repeat must use the verified
+			// local file even when the remote read boundary becomes unavailable.
+			cached := h.(*blobHTTPHandler)
+			remote := cached.store
+			cached.store = unavailableBlobReads{remote}
+			w = httptest.NewRecorder()
+			r = httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash, nil)
+			r.Header.Set("Range", "bytes=20-31")
+			h.ServeHTTP(w, r)
+			cached.store = remote
+			if w.Code != http.StatusPartialContent || !bytes.Equal(w.Body.Bytes(), body[20:32]) {
+				t.Fatalf("cached range status=%d bytes=%d", w.Code, w.Body.Len())
 			}
 			w = httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/beta/"+hash, nil))

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -76,4 +77,54 @@ func TestArtifactMetricsReportReceiptCount(t *testing.T) {
 			t.Fatalf("missing %q in %s", value, w.Body.String())
 		}
 	}
+}
+
+func TestArtifactMetricsKeepsLastSuccessfulCountsAfterRefreshFailure(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRevisionStore(ctx, db, &revisionTestObjects{objects: map[string][]byte{}}); err != nil {
+		t.Fatal(err)
+	}
+	m := &artifactMetrics{store: db}
+	w := httptest.NewRecorder()
+	m.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(w.Body.String(), "galpi_metadata_stats_up 1\n") {
+		t.Fatalf("first scrape: %s", w.Body.String())
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.metadataMu.Lock()
+	m.metadataAt = time.Now().Add(-artifactMetadataStatsInterval)
+	m.metadataMu.Unlock()
+	w = httptest.NewRecorder()
+	m.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, value := range []string{"galpi_metadata_stats_up 0\n", "galpi_journal_receipts 0\n", "galpi_metadata_stats_age_seconds"} {
+		if !strings.Contains(w.Body.String(), value) {
+			t.Fatalf("missing %q in %s", value, w.Body.String())
+		}
+	}
+}
+
+func TestArtifactMetricsConcurrentCachedScrapes(t *testing.T) {
+	ctx := context.Background()
+	db, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m := &artifactMetrics{store: db}
+	m.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	var group sync.WaitGroup
+	for range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			m.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		}()
+	}
+	group.Wait()
 }

@@ -18,8 +18,11 @@ rollback.
 
 The API root is `/api/v1/artifact/workspaces/{workspace}/collections/{collection}`:
 
-- `PUT /artifacts/{name}` writes JSON with `parent`, `operation`, and
-  base64-encoded `body`. Use an empty `parent` for the first revision and the
+- `PUT /artifacts/{name}` accepts `multipart/form-data` with exactly two parts,
+  in order: `metadata` with `Content-Type: application/json`, then `body` with
+  `Content-Type: application/octet-stream`. Metadata contains `parent`,
+  `operation`, and optional `actor` and `action`. The binary body is not base64.
+  Use an empty `parent` for the first revision and the
   current head thereafter. Reuse an `operation` only for the same retry.
   Optional `actor` and `action` fields record caller-provided history; they are
   not authentication. The decoded body limit defaults to 3 MiB. Requests that
@@ -42,11 +45,49 @@ ranges. Blobs are immutable and scoped by workspace; this scope is not access
 control. The service does not automatically delete blobs.
 
 Set `ARTIFACT_REVISION_MAX_BYTES` and `ARTIFACT_BLOB_MAX_BYTES` to configure
-the maximum decoded revision and uploaded blob sizes in bytes. Defaults are
+the maximum binary revision and uploaded blob sizes in bytes. Defaults are
 3 MiB and 256 MiB. Each accepts an integer from 1 to 1 GiB. Lowering the blob
 upload limit does not prevent reads of blobs already stored within the 1 GiB
 maximum. Lowering the revision upload limit also preserves reads of previously
 stored revisions up to the 1 GiB maximum.
+
+Revision uploads have a configurable whole-request deadline and admission limit.
+The deadline covers multipart reading, storage calls, and generation retries. Set
+`ARTIFACT_REVISION_UPLOAD_TIMEOUT` from `1s` to `30m` (default `30m`) and
+`ARTIFACT_REVISION_UPLOAD_CONCURRENCY` from 1 to 4 (default 1). Admission happens
+before multipart parsing; a full admission limit returns HTTP 503. Metadata is
+limited to 2 KiB. Empty binary bodies are allowed. Duplicate, missing, extra,
+or misordered parts, encoded parts, and truncated multipart delimiters are
+rejected before any revision mutation. Standard MIME epilogues are allowed.
+The previous JSON/base64 request and response formats are replaced by this
+binary transport; clients must update their encoding.
+
+The server copies a revision body to a private temporary file while computing
+SHA-256. The storage adapter uploads a rewindable reader with bounded buffers.
+Generation retries reuse that file. Identical operation retries compare the
+existing bytes as streams. A request is acknowledged only after the same
+metadata, journal, lifecycle, and archive-durability checks as before. Temporary
+files are removed after success, failure, cancellation, or response completion;
+they are not part of durable recovery. An abrupt process exit can leave temporary
+files until the temporary volume is cleared or recreated. Existing stored records
+and revision IDs do not change.
+
+Revision GET and operation-lookup responses use `multipart/mixed`: a `metadata`
+JSON part containing `revision`, `record`, and `size`, followed by a binary
+`body` part. The server verifies the complete stored body before sending response
+headers. Two concurrent revision downloads are allowed; additional requests
+receive HTTP 503. Reads retain the 1 GiB hard maximum when an upload limit is
+lowered. SDK buffers and the JSON metadata stay bounded independently of body
+size. Defaults remain 3 MiB for revisions and 256 MiB for blobs.
+
+Example upload (the metadata part must precede the body part):
+
+```sh
+curl --fail-with-body -X PUT \
+  -F 'metadata={"parent":"","operation":"write-1","actor":"writer","action":"save"};type=application/json' \
+  -F 'body=@page.json;type=application/octet-stream' \
+  'http://127.0.0.1:8101/api/v1/artifact/workspaces/demo/collections/pages/artifacts/home'
+```
 
 Blob transfers stage data on local temporary storage. The service allows two
 concurrent transfers and verifies a whole blob before serving it, even for a
@@ -54,6 +95,17 @@ range request. Reserve at least twice the maximum existing blob size for the
 temporary directory. The Helm chart defaults to 2 GiB and exposes
 `artifact.tempStorageSize`; increase it when needed. Uploads have a 30-minute
 read deadline.
+
+Set `ARTIFACT_BLOB_CACHE_BYTES` to a byte capacity from 0 to 64 GiB to enable
+a process-local verified blob cache. The default is 0 (disabled). Each miss
+fetches and verifies the complete body. Hits serve byte ranges from the verified
+local file without fetching the object again. Entries use LRU eviction; active
+readers retain their files. The cache uses a private temporary directory, trusts
+no files from earlier processes, and is removed on shutdown. Reserve temporary
+space for the cache capacity plus twice the largest stored blob. Cache hits do
+not check for later remote corruption; they return the previously verified
+immutable content.
+
 
 ## Persistence and recovery
 
@@ -72,8 +124,25 @@ to `before-ack` to wait for the archive before acknowledging mutations. In
 `async` mode, losing the Rhiza local data before archive synchronization may
 lose acknowledged metadata and retry records. Indefinite retry guarantees apply
 only to state that survives that loss. The artifact prefix also holds
-pending and resolved records for recovery. An unresolved mutation can prevent
-readiness until Rhiza verifies it. Do not remove these records independently.
+revision pending and resolved records and historical release journals for
+recovery. Revision attempts keep separate in-memory recovery state per operation;
+an unresolved attempt does not serialize unrelated committed reads or writes.
+Readiness can still report an unresolved idle attempt. Do not remove durable
+journals independently.
+
+New release creation and activation use an application request ledger inside
+the same Rhiza transaction as their metadata changes. The ledger keeps input
+identity and success or conflict outcomes indefinitely, including activations
+that made no state change. Repeating such a conflict cannot become a success
+after later state changes. New release requests do not write pending/resolved
+objects. Historical release journals are recovered after their schema is
+initialized and before serving requests. The configured `async` or `before-ack`
+durability still applies; a canonical local read alone does not prove remote
+archive durability.
+
+A new release-ledger format marker prevents older binaries from reopening the
+same state. Keep the marker with every backup. Binary rollback requires a
+consistent pre-upgrade backup, including both storage prefixes.
 
 Local mode supports one Rhiza node and one writer. Cluster mode uses three
 Rhiza voters and linearizable reads. It has an isolated S3 emulator quorum
@@ -89,7 +158,7 @@ startup after an upgrade scans existing legacy journals once; a large backlog
 can make this startup slow. If using the Helm chart, set its startup probe
 window to accommodate the migration.
 
-Request IDs and the records needed to prove their outcomes have no expiry.
+Request IDs and the records needed to prove their outcomes have no expiry. New release request ledger rows also have no expiry.
 Do not prune them by age or during backup, migration, or garbage collection.
 Monitor `galpi_journal_receipts` and provision storage for continued growth.
 
@@ -183,3 +252,41 @@ API or relabel it as an HA archive.
 
 The chart does not schedule that additional offline copy. Monitor Rhiza archive
 health and periodically verify recovery with the matching artifact bodies.
+
+## Maintenance and release checks
+
+For a permanently retired cluster peer, first fence its writer, storage access,
+and in-flight requests. Keep that identity retired throughout recovery. Then
+send `POST /api/v1/maintenance/peers/{node-id}/recover` with JSON
+`{"writer_fenced":true}`. The endpoint refuses Local mode, self recovery, and
+peers still listed as voters; it uses the live node's existing Rhiza store.
+The boolean is an operator assertion, not proof of infrastructure fencing.
+This endpoint shares the service's trusted-network boundary and has no separate
+authentication. Membership inspection does not make an unfenced peer safe.
+Recovery is not automatically triggered by elapsed time or peer removal.
+
+Metadata count metrics refresh at most once every 30 seconds. Failed refreshes
+report `galpi_metadata_stats_up 0` and retain prior values; use
+`galpi_metadata_stats_age_seconds` to detect stale data.
+
+Image publication requires a successful `CI` push run on `main` for the exact
+tagged source commit. That workflow includes Go, Helm, and the three-provider
+Floci contract. A PR-only run or successful run for another commit does not
+satisfy the gate.
+
+Retired-peer recovery requires Rhiza membership inspection. In the pinned Rhiza
+version this is available only for a cluster created with
+`RHIZA_ENABLE_RECONFIGURATION=true` (Helm:
+`rhiza.cluster.enableReconfiguration: true`). The default remains false;
+Galpi does not enable membership changes implicitly. Do not change the
+reconfiguration mode of an existing archive without following Rhiza's
+compatibility and recovery rules. A membership snapshot is observational;
+operator fencing must remain in force throughout recovery.
+
+Revision staging shares temporary storage with blob transfers and the optional
+blob cache. Reserve space for the admitted revision uploads, two largest stored
+revision downloads, two largest stored blobs, and the cache. In bytes, a safe
+planning minimum is `revisionUploadConcurrency * revisionMaxBytes +
+2 * largestStoredRevisionBytes + 2 * largestStoredBlobBytes + blobCacheBytes`.
+Use stored maxima when limits have been lowered. Disk exhaustion fails the
+request and removes its temporary file; it does not authorize a metadata commit.

@@ -24,7 +24,7 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 	}
 	done := make(map[string]bool, len(resolved))
 	for _, key := range resolved {
-		if key == journalFenceKey || key == bodyKeyFenceKey {
+		if key == journalFenceKey || key == bodyKeyFenceKey || key == releaseLedgerFenceKey {
 			data, err := s.objects.Get(ctx, "resolved/"+key)
 			if err != nil || !isDowngradeFence(key, data) {
 				return errors.New("invalid downgrade fence")
@@ -37,7 +37,11 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 		done[key] = true
 	}
 	seen := make(map[string]bool, len(pending))
-	var own []pendingRevision
+	type durablePendingRevision struct {
+		pending pendingRevision
+		data    []byte
+	}
+	var own []durablePendingRevision
 	var foreign []pendingRevision
 	for _, key := range pending {
 		if seen[key] {
@@ -72,7 +76,7 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			continue
 		}
 		if item.NodeID == "" || item.NodeID == s.nodeID {
-			own = append(own, item)
+			own = append(own, durablePendingRevision{pending: item, data: data})
 		} else {
 			foreign = append(foreign, item)
 		}
@@ -102,12 +106,18 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 		deleteResolvedJournal(ctx, s.objects, "pending", "resolved", key)
 	}
 
-	if len(own) > 1 {
-		return errors.New("multiple unresolved revision mutations for node")
-	}
-	if len(own) == 1 {
-		if err := s.recoverItem(ctx, own[0]); err != nil {
+	var recoveryErr error
+	for _, item := range own {
+		flight, err := s.retainFlight(item.pending, item.data, errors.New("revision durability is uncertain"))
+		if err != nil {
 			return err
+		}
+		flight.mu.Lock()
+		err = s.recoverFlight(ctx, flight)
+		flight.mu.Unlock()
+		s.releaseRecoveredFlight(flight)
+		if err != nil && recoveryErr == nil {
+			recoveryErr = err
 		}
 	}
 	if !s.index.local {
@@ -134,7 +144,7 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			_ = s.confirmAndMarkResolved(ctx, item, raw, resolved)
 		}
 	}
-	return nil
+	return recoveryErr
 }
 
 func (s *revisionStore) recoverItem(ctx context.Context, pending pendingRevision) error {
@@ -254,8 +264,7 @@ func (s *revisionStore) confirmAndMarkResolved(ctx context.Context, pending pend
 	if err != nil {
 		return errors.New("revision durability is uncertain: object key is invalid")
 	}
-	body, err := s.objects.Get(ctx, bodyKey)
-	if err != nil || revisionHash(body) != pending.Record.BodyHash {
+	if err := s.verifyRevisionObject(ctx, bodyKey, pending.Record.BodyHash); err != nil {
 		return errors.New("revision durability is uncertain: object missing or invalid")
 	}
 	if err := s.markResolved(ctx, pending); err != nil {
@@ -301,8 +310,7 @@ func (s *revisionStore) recoverExpiredByState(ctx context.Context, pending pendi
 		if err != nil {
 			return errors.New("revision durability is uncertain: expired request object key is invalid")
 		}
-		body, err := s.objects.Get(ctx, bodyKey)
-		if err != nil || revisionHash(body) != pending.Record.BodyHash {
+		if err := s.verifyRevisionObject(ctx, bodyKey, pending.Record.BodyHash); err != nil {
 			return errors.New("revision durability is uncertain: expired request object mismatch")
 		}
 		if err := s.markResolved(ctx, pending); err != nil {
@@ -323,6 +331,9 @@ func (s *revisionStore) RecoverPeerNode(ctx context.Context, peerNodeID string) 
 		return errors.New("peer recovery requires a distinct peer node ID")
 	}
 	if !s.index.local {
+		if !s.index.reconfiguration {
+			return errors.New("peer recovery requires Rhiza reconfiguration support")
+		}
 		status, err := s.index.db.MembershipStatus()
 		if err != nil {
 			return fmt.Errorf("check membership before peer recovery: %w", err)
@@ -332,11 +343,6 @@ func (s *revisionStore) RecoverPeerNode(ctx context.Context, peerNodeID string) 
 				return fmt.Errorf("peer %q is still an active cluster voter", peerNodeID)
 			}
 		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
-		return err
 	}
 	pending, err := s.objects.List(ctx, "pending")
 	if err != nil {
@@ -365,7 +371,15 @@ func (s *revisionStore) RecoverPeerNode(ctx context.Context, peerNodeID string) 
 		if item.NodeID != peerNodeID {
 			continue
 		}
-		if err := s.recoverItem(ctx, item); err != nil {
+		flight, err := s.retainFlight(item, data, errors.New("revision durability is uncertain"))
+		if err != nil {
+			return err
+		}
+		flight.mu.Lock()
+		err = s.recoverFlight(ctx, flight)
+		flight.mu.Unlock()
+		s.releaseRecoveredFlight(flight)
+		if err != nil {
 			return err
 		}
 	}

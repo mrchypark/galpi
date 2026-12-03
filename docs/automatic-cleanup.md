@@ -47,9 +47,12 @@ restored counter cannot reuse an older, already-mature pacing record.
 At startup, Galpi can resolve some pending revisions from another node when
 Rhiza confirms their outcome or a collection marker exists. An unresolved
 intent from a permanently removed peer may remain when Rhiza reports its
-outcome as unknown or expired and no collection marker exists. The internal
-retired-peer recovery method is not connected to an operational trigger.
-Do not assume these intents are automatically recovered after node removal.
+outcome as unknown or expired and no collection marker exists. After fencing the retired writer and all in-flight requests, an operator can
+invoke `POST /api/v1/maintenance/peers/{node-id}/recover` with
+`{"writer_fenced":true}` on a live node. The endpoint refuses a peer still
+listed as a voter. Keep the identity retired throughout recovery. The request
+assertion does not fence infrastructure. These intents are not automatically
+recovered merely because a node was removed.
 
 Before upgrading, stop any older collector that can delete generation bodies.
 For whole-generation disaster recovery, fence the old writers and resolve
@@ -67,6 +70,20 @@ metadata and retry records that had not reached the archive when the
 authoritative local data is lost. Use `before-ack` when those acknowledgements
 must survive that loss.
 
+## Reference lookup and integrity
+
+History changes update a body-key reference projection in the same Rhiza
+transaction. SQL triggers increment an audit epoch on every history or
+projection insert, update, or delete. Before trusting a negative lookup, Galpi
+validates every history record and its projection at one unchanged epoch.
+It reuses that validation only while the epoch is unchanged. Any change forces
+another audit; a concurrent change, missing projection, or corrupt record
+prevents deletion for that cycle. The collector checks again after claiming a
+body. Writers remain free to commit while the audit runs; sustained changes
+can defer collection. The initial backfill runs once and is archived with its
+completion marker. This optimization does not certify arbitrary out-of-band
+physical storage edits; recovery continues to depend on Rhiza's storage checks.
+
 ## Verification boundary
 
 `./scripts/rhiza-cloud-contract.sh` runs provider contract tests against isolated
@@ -76,3 +93,12 @@ and the `GALPI_TEST_REAL_S3_*` environment variables; see
 exercise failed and delayed writes, collection, Rhiza recovery, and quorum
 loss. Emulator and isolated S3 results do not establish production GCS or
 Azure behavior, cloud failover, or exhaustive failure interleavings.
+
+Retired-peer recovery requires Rhiza membership inspection. In the pinned Rhiza
+version this is available only for a cluster created with
+`RHIZA_ENABLE_RECONFIGURATION=true` (Helm:
+`rhiza.cluster.enableReconfiguration: true`). The default remains false;
+Galpi does not enable membership changes implicitly. Do not change the
+reconfiguration mode of an existing archive without following Rhiza's
+compatibility and recovery rules. A membership snapshot is observational;
+operator fencing must remain in force throughout recovery.

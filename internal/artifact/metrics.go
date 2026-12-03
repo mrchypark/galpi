@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -11,12 +12,19 @@ import (
 )
 
 type artifactMetrics struct {
-	requests      atomic.Uint64
-	clientErrors  atomic.Uint64
-	serverErrors  atomic.Uint64
-	durationNanos atomic.Uint64
-	startup       time.Duration
-	store         *rhizaStore
+	requests        atomic.Uint64
+	clientErrors    atomic.Uint64
+	serverErrors    atomic.Uint64
+	durationNanos   atomic.Uint64
+	startup         time.Duration
+	store           *rhizaStore
+	metadataMu      sync.Mutex
+	metadataAt      time.Time
+	metadataSuccess time.Time
+	metadataOK      bool
+	metadataHave    bool
+	receipts        int64
+	pending         int64
 }
 
 type artifactMetricResponse struct {
@@ -63,23 +71,48 @@ func (m *artifactMetrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	fmt.Fprintf(w, "# TYPE galpi_http_requests_total counter\ngalpi_http_requests_total %d\n# TYPE galpi_http_client_errors_total counter\ngalpi_http_client_errors_total %d\n# TYPE galpi_http_server_errors_total counter\ngalpi_http_server_errors_total %d\n# TYPE galpi_http_request_duration_seconds_sum counter\ngalpi_http_request_duration_seconds_sum %g\n# TYPE galpi_startup_duration_seconds gauge\ngalpi_startup_duration_seconds %g\n", m.requests.Load(), m.clientErrors.Load(), m.serverErrors.Load(), float64(m.durationNanos.Load())/float64(time.Second), m.startup.Seconds())
-	var receipts, pending int64
-	up := 0
+	receipts, pending, up, age := m.metadataStats(r.Context())
+	fmt.Fprintf(w, "# TYPE galpi_metadata_stats_up gauge\ngalpi_metadata_stats_up %d\n", up)
+	if age >= 0 {
+		fmt.Fprintf(w, "# TYPE galpi_metadata_stats_age_seconds gauge\ngalpi_metadata_stats_age_seconds %g\n", age)
+	}
+	if age >= 0 {
+		fmt.Fprintf(w, "# TYPE galpi_journal_receipts gauge\ngalpi_journal_receipts %d\n# TYPE galpi_outbox_pending gauge\ngalpi_outbox_pending %d\n", receipts, pending)
+	}
+}
+
+const artifactMetadataStatsInterval = 30 * time.Second
+
+func (m *artifactMetrics) metadataStats(requestCtx context.Context) (int64, int64, int, float64) {
+	m.metadataMu.Lock()
+	defer m.metadataMu.Unlock()
+	if !m.metadataAt.IsZero() && time.Since(m.metadataAt) < artifactMetadataStatsInterval {
+		return m.metadataResult()
+	}
+	m.metadataAt = time.Now()
+	m.metadataOK = false
 	if m.store != nil && m.store.db != nil {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(requestCtx, 2*time.Second)
 		rows, err := m.store.db.Query(ctx, rhiza.QueryRequest{SQL: "SELECT (SELECT COUNT(*) FROM galpi_journal_receipt), (SELECT COUNT(*) FROM operable_outbox WHERE status='pending')", Consistency: m.store.readConsistency()})
 		cancel()
 		if err == nil && len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 {
-			var ok1, ok2 bool
-			receipts, ok1 = rows.Rows[0][0].(int64)
-			pending, ok2 = rows.Rows[0][1].(int64)
+			receipts, ok1 := rows.Rows[0][0].(int64)
+			pending, ok2 := rows.Rows[0][1].(int64)
 			if ok1 && ok2 {
-				up = 1
+				m.receipts, m.pending, m.metadataOK, m.metadataHave, m.metadataSuccess = receipts, pending, true, true, time.Now()
 			}
 		}
 	}
-	fmt.Fprintf(w, "# TYPE galpi_metadata_stats_up gauge\ngalpi_metadata_stats_up %d\n", up)
-	if up == 1 {
-		fmt.Fprintf(w, "# TYPE galpi_journal_receipts gauge\ngalpi_journal_receipts %d\n# TYPE galpi_outbox_pending gauge\ngalpi_outbox_pending %d\n", receipts, pending)
+	return m.metadataResult()
+}
+
+func (m *artifactMetrics) metadataResult() (int64, int64, int, float64) {
+	age := -1.0
+	if m.metadataHave {
+		age = time.Since(m.metadataSuccess).Seconds()
 	}
+	if m.metadataOK {
+		return m.receipts, m.pending, 1, age
+	}
+	return m.receipts, m.pending, 0, age
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -14,7 +13,6 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
-	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/minio/minio-go/v7"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
@@ -254,17 +252,6 @@ func readRevisionObject(r io.ReadCloser, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func verifyExistingRevision(ctx context.Context, store revisionObjects, key string, body []byte) error {
-	existing, err := store.Get(ctx, key)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(existing, body) {
-		return errors.New("immutable revision object collision")
-	}
-	return nil
-}
-
 func verifyGCSPreconditionFailed(ctx context.Context, err error, verify func(context.Context) error) (bool, error) {
 	var apiErr *googleapi.Error
 	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusPreconditionFailed {
@@ -299,25 +286,10 @@ func writeGCSIfAbsent(ctx context.Context, writer gcsConditionalWriter, body io.
 }
 
 func (s *gcsRevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
-	name, err := revisionObjectKey(s.prefix, key)
-	if err != nil {
-		return err
-	}
-	writer := s.client.Bucket(s.bucket).Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
-	_, err = writeGCSIfAbsent(ctx, writer, bytes.NewReader(body), func(ctx context.Context) error {
-		return verifyExistingRevision(ctx, s, key, body)
-	})
-	return err
+	return s.PutReaderIfAbsent(ctx, key, bytes.NewReader(body), int64(len(body)))
 }
 func (s *gcsRevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {
-	name, err := revisionObjectKey(s.prefix, key)
-	if err != nil {
-		return nil, err
-	}
-	r, err := s.client.Bucket(s.bucket).Object(name).NewReader(ctx)
-	if errors.Is(err, storage.ErrObjectNotExist) {
-		return nil, errRevisionObjectNotFound
-	}
+	r, err := s.OpenReader(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -325,64 +297,25 @@ func (s *gcsRevisionObjects) Get(ctx context.Context, key string) ([]byte, error
 }
 
 func (s *s3RevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
-	name, err := revisionObjectKey(s.prefix, key)
-	if err != nil {
-		return err
-	}
-	opts := minio.PutObjectOptions{ContentType: "application/octet-stream"}
-	opts.SetMatchETagExcept("*")
-	_, err = s.client.PutObject(ctx, s.bucket, name, bytes.NewReader(body), int64(len(body)), opts)
-	if err != nil && minio.ToErrorResponse(err).StatusCode == 412 {
-		return verifyExistingRevision(ctx, s, key, body)
-	}
-	return err
+	return s.PutReaderIfAbsent(ctx, key, bytes.NewReader(body), int64(len(body)))
 }
 func (s *s3RevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {
-	name, err := revisionObjectKey(s.prefix, key)
+	r, err := s.OpenReader(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.client.GetObject(ctx, s.bucket, name, minio.GetObjectOptions{})
-	if err != nil {
-		return nil, err
-	}
-	data, err := readRevisionObject(r, s.limit)
-	if err != nil && minio.ToErrorResponse(err).Code == "NoSuchKey" {
-		return nil, errRevisionObjectNotFound
-	}
-	return data, err
+	return readRevisionObject(r, s.limit)
 }
 
 func (s *azureRevisionObjects) PutIfAbsent(ctx context.Context, key string, body []byte) error {
-	name, err := revisionObjectKey(s.prefix, key)
-	if err != nil {
-		return err
-	}
-	any := azcore.ETagAny
-	_, err = s.client.UploadBuffer(ctx, s.bucket, name, body, &azblob.UploadBufferOptions{AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &any}}})
-	var responseErr *azcore.ResponseError
-	if errors.As(err, &responseErr) && (responseErr.StatusCode == 412 || (responseErr.StatusCode == 409 && responseErr.ErrorCode == "BlobAlreadyExists")) {
-		return verifyExistingRevision(ctx, s, key, body)
-	}
-	return err
+	return s.PutReaderIfAbsent(ctx, key, bytes.NewReader(body), int64(len(body)))
 }
 func (s *azureRevisionObjects) Get(ctx context.Context, key string) ([]byte, error) {
-	name, err := revisionObjectKey(s.prefix, key)
+	r, err := s.OpenReader(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	response, err := s.client.DownloadStream(ctx, s.bucket, name, nil)
-	var responseErr *azcore.ResponseError
-	if errors.As(err, &responseErr) && responseErr.ErrorCode == "BlobNotFound" {
-		return nil, errRevisionObjectNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if response.Body == nil {
-		return nil, fmt.Errorf("revision object response has no body")
-	}
-	return readRevisionObject(response.Body, s.limit)
+	return readRevisionObject(r, s.limit)
 }
 
 // Delete removes an object. A missing object is already deleted.

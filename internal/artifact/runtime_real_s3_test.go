@@ -35,14 +35,11 @@ func TestArtifactRuntimeRealS3StartupShutdownAndRecovery(t *testing.T) {
 	var written struct {
 		Revision string `json:"revision"`
 	}
-	first.request(t, http.MethodPut, "/api/v1/artifact/workspaces/runtime/collections/docs/artifacts/home", ArtifactWrite{
-		Operation: "runtime-write",
-		Body:      []byte("stored through the real S3 runtime"),
-	}, http.StatusOK, &written)
+	first.request(t, http.MethodPut, "/api/v1/artifact/workspaces/runtime/collections/docs/artifacts/home", revisionTestUpload{Metadata: ArtifactWrite{Operation: "runtime-write"}, Body: []byte("stored through the real S3 runtime")}, http.StatusOK, &written)
 	if len(written.Revision) != 64 {
 		t.Fatalf("written revision = %q", written.Revision)
 	}
-	var initial ArtifactBody
+	var initial revisionWireResponse
 	first.request(t, http.MethodGet, "/api/v1/artifact/workspaces/runtime/collections/docs/artifacts/home/revisions/"+written.Revision, nil, http.StatusOK, &initial)
 	if initial.Revision != written.Revision || string(initial.Body) != "stored through the real S3 runtime" {
 		t.Fatalf("initial body = %+v", initial)
@@ -54,7 +51,7 @@ func TestArtifactRuntimeRealS3StartupShutdownAndRecovery(t *testing.T) {
 	}
 	second := startRealS3Runtime(t, cfg, contentPrefix)
 	second.awaitReady(t)
-	var recovered ArtifactBody
+	var recovered revisionWireResponse
 	second.request(t, http.MethodGet, "/api/v1/artifact/workspaces/runtime/collections/docs/artifacts/home/revisions/"+written.Revision, nil, http.StatusOK, &recovered)
 	if recovered.Revision != written.Revision || string(recovered.Body) != "stored through the real S3 runtime" {
 		t.Fatalf("recovered body = %+v", recovered)
@@ -134,6 +131,21 @@ func (runtime *realS3Runtime) awaitReady(t *testing.T) {
 
 func (runtime *realS3Runtime) request(t *testing.T, method, path string, input any, status int, output any) {
 	t.Helper()
+	if upload, ok := input.(revisionTestUpload); ok {
+		request := newSmallRevisionRequest(t, method, runtime.baseURL+path, upload.Metadata, upload.Body)
+		response, err := runtime.client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != status {
+			t.Fatalf("write status=%d", response.StatusCode)
+		}
+		if output != nil && json.NewDecoder(response.Body).Decode(output) != nil {
+			t.Fatal("invalid revision write result")
+		}
+		return
+	}
 	var body io.Reader
 	if input != nil {
 		raw, err := json.Marshal(input)
@@ -154,6 +166,10 @@ func (runtime *realS3Runtime) request(t *testing.T, method, path string, input a
 		t.Fatalf("request %s %s: %v", method, path, err)
 	}
 	defer response.Body.Close()
+	if streamed, ok := output.(*revisionWireResponse); ok && response.StatusCode == status {
+		*streamed = readRevisionMultipart(t, response.Header.Get("Content-Type"), response.Body)
+		return
+	}
 	raw, err := io.ReadAll(response.Body)
 	if err != nil {
 		t.Fatalf("read response: %v", err)

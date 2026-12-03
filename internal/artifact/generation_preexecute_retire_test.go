@@ -286,7 +286,11 @@ func TestRevisionRecoveryUsesDefinitiveCollectionClaim(t *testing.T) {
 	if len(objects.retired) != 1 {
 		t.Fatalf("retired=%v", objects.retired)
 	}
-	store.pendingKnownNoop = false // A restarted process cannot retain the live proof.
+	store.flightsMu.Lock()
+	for _, flight := range store.flights {
+		flight.pendingKnownNoop = false // A restarted process cannot retain the live proof.
+	}
+	store.flightsMu.Unlock()
 	if err := store.Ready(ctx); err != nil {
 		t.Fatalf("recover collection claim: %v", err)
 	}

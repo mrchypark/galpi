@@ -127,3 +127,25 @@ rhiza:
     topologySpread:
       whenUnsatisfiable: ScheduleAnyway
 ```
+
+## Transfer limits and cache
+
+`artifact.revisionUploadTimeout` defaults to `30m` and accepts durations from
+`1s` to `30m`. `artifact.revisionUploadConcurrency` defaults to 1 and accepts
+1 through 4. Requests above the concurrent revision limit receive HTTP 503.
+Revision metadata is JSON and bodies are binary multipart data. Bodies use
+private temporary files and bounded SDK buffers. Two revision downloads can
+stage concurrently. Size `artifact.tempStorageSize` for admitted revision
+uploads, two largest stored revisions, two largest stored blobs, and the cache;
+include historical objects larger than newly lowered upload limits.
+
+`artifact.blobCacheBytes` defaults to 0 (disabled). A positive value, up to
+64 GiB, caches fully verified blob files for repeated and range reads. Set
+`artifact.tempStorageSize` to cover the cache plus twice the largest stored
+blob, including older blobs larger than a newly lowered upload limit.
+
+`rhiza.cluster.enableReconfiguration` defaults to false. Set it to true when
+creating a cluster that needs Rhiza's certified voter replacement and Galpi's
+retired-peer recovery endpoint. All voters must opt in. Follow Rhiza's archive
+compatibility rules; this value is not an automatic migration of an existing
+cluster. The Rhiza management listener remains separate from the Galpi API.

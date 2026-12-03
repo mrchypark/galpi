@@ -33,6 +33,21 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 
 	request := func(method, path string, body any, want int, out any) {
 		t.Helper()
+		if upload, ok := body.(revisionTestUpload); ok {
+			req := newSmallRevisionRequest(t, method, server.URL+path, upload.Metadata, upload.Body)
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != want {
+				t.Fatalf("%s %s: status=%d want=%d", method, path, resp.StatusCode, want)
+			}
+			if out != nil && json.NewDecoder(resp.Body).Decode(out) != nil {
+				t.Fatal("invalid write result")
+			}
+			return
+		}
 		var data []byte
 		if body != nil {
 			data, err = json.Marshal(body)
@@ -55,6 +70,10 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Fatalf("%s %s: status=%d want=%d", method, path, resp.StatusCode, want)
 		}
+		if streamed, ok := out.(*revisionWireResponse); ok {
+			*streamed = readRevisionMultipart(t, resp.Header.Get("Content-Type"), resp.Body)
+			return
+		}
 		if out != nil && json.NewDecoder(resp.Body).Decode(out) != nil {
 			t.Fatalf("%s %s: invalid JSON response", method, path)
 		}
@@ -64,12 +83,12 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	var first, second struct {
 		Revision string `json:"revision"`
 	}
-	request(http.MethodPut, base+"/artifacts/home", ArtifactWrite{Operation: "write-one:committed", Action: "knowledge:write", Actor: "operable.user+1", Body: []byte("one")}, http.StatusOK, &first)
-	request(http.MethodPut, base+"/artifacts/home", ArtifactWrite{Parent: first.Revision, Operation: "write-two", Body: []byte("two")}, http.StatusOK, &second)
+	request(http.MethodPut, base+"/artifacts/home", revisionTestUpload{Metadata: ArtifactWrite{Operation: "write-one:committed", Action: "knowledge:write", Actor: "operable.user+1"}, Body: []byte("one")}, http.StatusOK, &first)
+	request(http.MethodPut, base+"/artifacts/home", revisionTestUpload{Metadata: ArtifactWrite{Parent: first.Revision, Operation: "write-two"}, Body: []byte("two")}, http.StatusOK, &second)
 	if len(first.Revision) != 64 || len(second.Revision) != 64 || first.Revision == second.Revision {
 		t.Fatalf("revisions=%q,%q", first.Revision, second.Revision)
 	}
-	request(http.MethodPut, base+"/artifacts/notes", ArtifactWrite{Operation: "write-notes", Body: []byte("notes")}, http.StatusOK, nil)
+	request(http.MethodPut, base+"/artifacts/notes", revisionTestUpload{Metadata: ArtifactWrite{Operation: "write-notes"}, Body: []byte("notes")}, http.StatusOK, nil)
 	var artifactPage ArtifactListPage
 	request(http.MethodGet, base+"/artifacts?limit=1", nil, http.StatusOK, &artifactPage)
 	if strings.Join(artifactPage.Artifacts, ",") != "home" || artifactPage.NextCursor == "" || strings.Contains(artifactPage.NextCursor, "home") {
@@ -80,7 +99,7 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	if strings.Join(artifactPage2.Artifacts, ",") != "notes" || artifactPage2.NextCursor != "" {
 		t.Fatalf("artifact page two=%+v", artifactPage2)
 	}
-	var read ArtifactBody
+	var read revisionWireResponse
 	request(http.MethodGet, fmt.Sprintf("%s/artifacts/home/revisions/%s", base, first.Revision), nil, http.StatusOK, &read)
 	if read.Revision != first.Revision || string(read.Body) != "one" {
 		t.Fatalf("first revision=%+v", read)
@@ -88,12 +107,12 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	if read.Record.Operation != "write-one:committed" || read.Record.Action != "knowledge:write" || read.Record.Actor != "operable.user+1" {
 		t.Fatalf("first record=%+v", read.Record)
 	}
-	var secondRead ArtifactBody
+	var secondRead revisionWireResponse
 	request(http.MethodGet, fmt.Sprintf("%s/artifacts/home/revisions/%s", base, second.Revision), nil, http.StatusOK, &secondRead)
 	if secondRead.Record.Action != "artifact.write" || secondRead.Record.Actor != "anonymous" {
 		t.Fatalf("default record=%+v", secondRead.Record)
 	}
-	var byOperation ArtifactBody
+	var byOperation revisionWireResponse
 	request(http.MethodGet, base+"/artifacts/home?operation=write-one%3Acommitted", nil, http.StatusOK, &byOperation)
 	if byOperation.Revision != first.Revision || string(byOperation.Body) != "one" || byOperation.Record != read.Record {
 		t.Fatalf("operation lookup=%+v", byOperation)

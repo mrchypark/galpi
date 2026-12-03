@@ -79,14 +79,12 @@ func newArtifactReleaseStore(ctx context.Context, artifacts artifactStore, index
 		nodeID = rhizaNodeID
 	}
 	s := &artifactReleaseStore{artifacts: artifacts, index: index, objects: revisions.objects, nodeID: nodeID, execute: index.db.Execute, resolve: index.db.ResolveExecute}
-	if err := s.recoverDurable(ctx); err != nil {
-		return nil, err
-	}
 	result, err := s.execute(ctx, rhiza.ExecuteRequest{RequestID: rhizaRequestID("artifact-release-schema", "v1"), Statements: []rhiza.SQLStatement{
 		{SQL: `CREATE TABLE IF NOT EXISTS operable_artifact_release (workspace TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(workspace,collection,id))`},
 		{SQL: `CREATE TABLE IF NOT EXISTS operable_artifact_release_active (workspace TEXT NOT NULL, collection TEXT NOT NULL, release_id TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(workspace,collection))`},
 		{SQL: `CREATE TABLE IF NOT EXISTS operable_artifact_release_operation (workspace TEXT NOT NULL, collection TEXT NOT NULL, operation TEXT NOT NULL, release_id TEXT NOT NULL, expected_generation INTEGER NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(workspace,collection,operation))`},
 		{SQL: `CREATE TABLE IF NOT EXISTS operable_artifact_release_history (workspace TEXT NOT NULL, collection TEXT NOT NULL, generation INTEGER NOT NULL, release_id TEXT NOT NULL, operation TEXT NOT NULL, PRIMARY KEY(workspace,collection,generation))`},
+		releaseLedgerSchema(),
 		{SQL: `CREATE TRIGGER IF NOT EXISTS operable_artifact_release_activate AFTER INSERT ON operable_artifact_release_operation BEGIN INSERT INTO operable_artifact_release_active(workspace,collection,release_id,generation) VALUES(NEW.workspace,NEW.collection,NEW.release_id,NEW.generation) ON CONFLICT(workspace,collection) DO UPDATE SET release_id=excluded.release_id,generation=excluded.generation WHERE operable_artifact_release_active.generation=NEW.expected_generation; INSERT INTO operable_artifact_release_history(workspace,collection,generation,release_id,operation) VALUES(NEW.workspace,NEW.collection,NEW.generation,NEW.release_id,NEW.operation); END`},
 	}})
 	if err != nil || result.Status != rhiza.MutationCommitted {
@@ -94,6 +92,12 @@ func newArtifactReleaseStore(ctx context.Context, artifacts artifactStore, index
 			return nil, fmt.Errorf("initialize artifact release store: %w", err)
 		}
 		return nil, fmt.Errorf("initialize artifact release store: mutation status %q", result.Status)
+	}
+	if err := s.recoverDurable(ctx); err != nil {
+		return nil, err
+	}
+	if err := ensureReleaseLedgerFence(ctx, index, revisions.objects); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
@@ -157,16 +161,16 @@ func (s *artifactReleaseStore) CreateRelease(ctx context.Context, workspace, col
 		}
 	}
 	for _, ref := range release.References {
-		if _, _, err := s.artifacts.read(ctx, workspace, collection, ref.Name, ref.Revision); err != nil {
+		if _, body, _, err := s.artifacts.index.OpenRevision(ctx, workspace, artifactProduct(collection), ref.Name, ref.Revision); err != nil {
 			return artifactReleaseManifest{}, fmt.Errorf("validate artifact release reference %q: %w", ref.Name, err)
+		} else if err := body.Close(); err != nil {
+			return artifactReleaseManifest{}, fmt.Errorf("close artifact release reference %q: %w", ref.Name, err)
 		}
 	}
-	request := rhiza.ExecuteRequest{RequestID: artifactReleaseRequestID("create", workspace, collection, release.ID), SQL: `INSERT INTO operable_artifact_release(workspace,collection,id,manifest) VALUES(?,?,?,?) ON CONFLICT(workspace,collection,id) DO NOTHING`, Args: []any{workspace, collection, release.ID, manifest}}
-	result, err := s.executeConfirmed(ctx, pendingArtifactRelease{NodeID: s.nodeID, Request: request, Workspace: workspace, Collection: collection, ReleaseID: release.ID, Manifest: manifest})
-	if err != nil {
+	if err := s.executeLedgerCreate(ctx, workspace, collection, release.ID, manifest); err != nil {
 		return artifactReleaseManifest{}, err
 	}
-	return s.releaseAfterMutation(ctx, workspace, collection, release.ID, manifest, result)
+	return s.releaseAfterMutation(ctx, workspace, collection, release.ID, manifest, rhiza.ExecuteResponse{Status: rhiza.MutationCommitted})
 }
 
 func (s *artifactReleaseStore) releaseAfterMutation(ctx context.Context, workspace, collection, id, manifest string, result rhiza.ExecuteResponse) (artifactReleaseManifest, error) {
@@ -202,13 +206,7 @@ func (s *artifactReleaseStore) ActivateRelease(ctx context.Context, workspace, c
 	if err := s.ready(ctx); err != nil {
 		return ArtifactReleaseActivation{}, err
 	}
-	generation := expectedGeneration + 1
-	request := rhiza.ExecuteRequest{RequestID: artifactReleaseRequestID("activate", workspace, collection, operation), SQL: `INSERT INTO operable_artifact_release_operation(workspace,collection,operation,release_id,expected_generation,generation) SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM operable_artifact_release WHERE workspace=? AND collection=? AND id=?) AND ((?=0 AND NOT EXISTS (SELECT 1 FROM operable_artifact_release_active WHERE workspace=? AND collection=?)) OR EXISTS (SELECT 1 FROM operable_artifact_release_active WHERE workspace=? AND collection=? AND generation=?)) ON CONFLICT(workspace,collection,operation) DO NOTHING`, Args: []any{workspace, collection, operation, releaseID, expectedGeneration, generation, workspace, collection, releaseID, expectedGeneration, workspace, collection, workspace, collection, expectedGeneration}}
-	result, err := s.executeConfirmed(ctx, pendingArtifactRelease{NodeID: s.nodeID, Request: request, Workspace: workspace, Collection: collection, ReleaseID: releaseID, Operation: operation, ExpectedGeneration: expectedGeneration})
-	if err != nil {
-		return ArtifactReleaseActivation{}, err
-	}
-	return s.activationAfterMutation(ctx, workspace, collection, operation, releaseID, expectedGeneration, result)
+	return s.executeLedgerActivation(ctx, workspace, collection, operation, releaseID, expectedGeneration)
 }
 
 func artifactReleaseRequestID(kind, workspace, collection, value string) string {
