@@ -302,6 +302,8 @@ func blobStoreError(w http.ResponseWriter, err error) {
 
 func newBlobStore(objects revisionObjects) (blobStore, error) {
 	switch o := objects.(type) {
+	case *driveRevisionObjects:
+		return driveBlobStore{o}, nil
 	case *gcsRevisionObjects:
 		return gcsBlobStore{o}, nil
 	case *s3RevisionObjects:

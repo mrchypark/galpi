@@ -29,6 +29,29 @@ configured maximum transfer size and available node storage.
 body limits in bytes. They default to 3145728 (3 MiB) and 268435456
 (256 MiB), and each accepts values from 1 through 1073741824 (1 GiB).
 
+## Optional Google Drive bodies
+
+Set both `artifact.drive.configSecret` and
+`artifact.drive.authSecret` to enable the Google Drive body backend.
+The chart mounts the configuration directory at `/etc/artifact/drive` and the
+authentication directory at `/etc/artifact/goauthy`, both read-only. It sets
+`ARTIFACT_DRIVE_CONFIG=/etc/artifact/drive/drive.json`. Directory mounts let
+Kubernetes update rotated Secret data without a Pod spec change. The default
+configuration key is `drive.json`; set `artifact.drive.configKey` when the
+configuration Secret uses another key. The authentication Secret is mounted
+without `items` or `subPath` and can hold the subject token, client secret, and
+DPoP key files named by the JSON configuration.
+
+The Drive configuration and authentication data are separate Secrets. The chart
+rejects a release when only one is set. When both are empty, it does not set
+the Drive environment variable or mounts, and Galpi uses its existing S3, GCS,
+or Azure body backend.
+
+Use a new, isolated `artifact.objectPrefix` for Drive. The Rhiza archive and
+the full artifact prefix remain required. See
+[Google Drive bodies](../../../docs/google-drive.md) for the configuration,
+credential, recovery, and migration limits.
+
 `artifact.durability` defaults to `async`. Set it to `before-ack` to wait for
 Rhiza archive persistence before acknowledging writes. With `async`, a Pod
 replacement that loses its local data before synchronization can lose
