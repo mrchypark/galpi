@@ -31,6 +31,7 @@ type driveGoauthyProtocolFixture struct {
 	t       *testing.T
 	now     time.Time
 	private *ecdsa.PrivateKey
+	secret  string
 	cfg     driveGoauthyConfig
 }
 
@@ -57,7 +58,7 @@ func newDriveGoauthyProtocolFixture(t *testing.T) *driveGoauthyProtocolFixture {
 	if err := os.WriteFile(keyPath, key, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return &driveGoauthyProtocolFixture{t: t, now: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC), private: private, cfg: driveGoauthyConfig{
+	return &driveGoauthyProtocolFixture{t: t, now: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC), private: private, secret: "client-secret", cfg: driveGoauthyConfig{
 		Issuer: "https://issuer.example/base", GrantID: "grant-01", ProviderID: "google", ConnectionGeneration: "generation-01", AccountID: "account-01",
 		Scopes: []string{"https://www.googleapis.com/auth/drive.file"}, CredentialVersion: 5, Resource: "https://galpi.example/connections", ConsumerClientID: "galpi-client",
 		SubjectTokenFile: write("subject", "subject-one\n"), ClientSecretFile: write("secret", "client-secret\n"), DPoPKeyFile: keyPath,
@@ -67,6 +68,25 @@ func newDriveGoauthyProtocolFixture(t *testing.T) *driveGoauthyProtocolFixture {
 func (f *driveGoauthyProtocolFixture) writeSubject(value string) {
 	if err := os.WriteFile(f.cfg.SubjectTokenFile, []byte(value+"\n"), 0o600); err != nil {
 		f.t.Fatal(err)
+	}
+}
+
+func (f *driveGoauthyProtocolFixture) verifyBasic(t *testing.T, r *http.Request) {
+	t.Helper()
+	clientID, secret, ok := r.BasicAuth()
+	if !ok {
+		t.Fatal("missing Basic authorization")
+	}
+	clientID, err := url.QueryUnescape(clientID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err = url.QueryUnescape(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clientID != f.cfg.ConsumerClientID || secret != f.secret {
+		t.Fatal("Basic identity or secret did not round-trip unchanged")
 	}
 }
 
@@ -188,6 +208,11 @@ func driveGoauthyProtocolGenerateIDs(t *testing.T, client *http.Client) error {
 
 func TestDriveGoauthyProtocolNativeSDKNonceRefreshAndDelegationRotation(t *testing.T) {
 	f := newDriveGoauthyProtocolFixture(t)
+	f.cfg.ConsumerClientID = "galpi:client&%+="
+	f.secret = " s:e&c%r+e=t "
+	if err := os.WriteFile(f.cfg.ClientSecretFile, []byte(f.secret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	jtis := map[string]bool{}
 	var tokenCalls, credentialCalls, statusCalls, refreshCalls, googleCalls int
 	f.cfg.now = func() time.Time { return f.now }
@@ -196,9 +221,7 @@ func TestDriveGoauthyProtocolNativeSDKNonceRefreshAndDelegationRotation(t *testi
 		case "/base/oidc/token":
 			tokenCalls++
 			f.verifyProof(r, "https://issuer.example/base/oidc/token", "", jtis)
-			if got, want := r.Header.Get("Authorization"), "Basic "+base64.StdEncoding.EncodeToString([]byte("galpi-client:client-secret")); got != want {
-				t.Fatalf("Basic authorization=%q want=%q", got, want)
-			}
+			f.verifyBasic(t, r)
 			form, err := url.ParseQuery(readDriveGoauthyProtocolBody(t, r))
 			if err != nil || form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" || form.Get("subject_token_type") != "urn:ietf:params:oauth:token-type:access_token" || form.Get("scope") != "goauthy.connections.use" || form.Get("resource") != f.cfg.Resource {
 				t.Fatalf("invalid token exchange form=%v err=%v", form, err)
@@ -320,6 +343,9 @@ func TestDriveGoauthyProtocolFailsClosedBeforeGoogle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newDriveGoauthyProtocolFixture(t)
 			f.cfg.now = func() time.Time { return f.now }
+			if tc.status == "refreshing" {
+				f.cfg.wait = func(context.Context, time.Duration) error { return errDriveGoauthyRetryable }
+			}
 			var refreshes, googleCalls int
 			f.cfg.issuerTransport = driveGoauthyProtocolRT(func(r *http.Request) (*http.Response, error) {
 				switch r.URL.Path {

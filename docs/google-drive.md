@@ -72,7 +72,9 @@ expiry before sending the request. It does not persist Google access tokens.
 Credential delivery does not refresh an upstream provider token. When a
 credential is unavailable, Galpi checks `/credential-status`, retries delivery
 once, and can request one explicit `/refresh`. GoAuthy enforces the grant's
-`allow_refresh` permission. An uncertain or terminal
+`allow_refresh` permission. If another worker is refreshing the credential,
+Galpi polls at five-second intervals for up to one minute. Request cancellation
+stops that wait. An uncertain or terminal
 failure requires the user to reconnect. Expired or revoked credentials stop
 new Google calls. Galpi does not retry an uncertain refresh exchange.
 
@@ -123,6 +125,15 @@ prefix contains any objects or Rhiza contains existing revision metadata.
 Use a separate deployment for new Drive data until you have a verified
 migration. Once bound, its provider, account, and folder
 cannot change. Stop older writers before you configure a fresh namespace.
+
+Do not switch a running native deployment to Drive through a rolling update.
+Provision a separate deployment with fresh metadata, archive, and artifact
+prefixes. Every node in that deployment must use the same backend.
+An empty-prefix check does not prove that an older process has stopped.
+Older binaries do not obey the backend binding, and Galpi cannot cancel their
+already dispatched storage writes. If you reuse a namespace outside this
+supported setup, first stop and fence every old writer at the storage or
+network boundary. No automatic native-to-Drive migration is provided.
 
 Local fake-HTTP tests can check request behavior. They do not establish parity
 with the live Google Drive service.

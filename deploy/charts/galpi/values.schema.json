@@ -16,7 +16,7 @@
     },
     "artifact": {
       "type": "object",
-      "required": ["port", "rhizaDir", "objectConfigMap", "objectSecret", "objectConfigKey", "objectPrefix", "caConfigMap", "drive"],
+      "required": ["port", "rhizaDir", "objectConfigMap", "objectSecret", "objectConfigKey", "objectPrefix", "caConfigMap"],
       "properties": {
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "tempStorageSize": {"type": "string", "minLength": 1},
