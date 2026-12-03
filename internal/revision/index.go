@@ -1,7 +1,10 @@
 // Package revision defines the immutable revision storage contract.
 package revision
 
-import "context"
+import (
+	"context"
+	"io"
+)
 
 // RevisionRecord binds an immutable object to a single document and operation.
 type RevisionRecord struct {
@@ -22,6 +25,9 @@ type RevisionRecord struct {
 type RevisionIndex interface {
 	CursorKey(context.Context) ([]byte, error)
 	Append(context.Context, RevisionRecord, []byte) (string, error)
+	AppendReader(context.Context, RevisionRecord, io.Reader) (string, error)
+	OpenRevision(context.Context, string, string, string, string) (RevisionRecord, io.ReadCloser, int64, error)
+	OpenOperation(context.Context, string, string, string, string) (string, RevisionRecord, io.ReadCloser, int64, error)
 	Read(context.Context, string, string, string, string) (RevisionRecord, []byte, error)
 	Head(context.Context, string, string, string) (string, error)
 	Documents(context.Context, string, string) ([]string, error)

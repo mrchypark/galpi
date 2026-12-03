@@ -2,12 +2,16 @@ package artifact
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,6 +77,47 @@ func TestArtifactRevisionHAQuorumIntegration(t *testing.T) {
 	artifacts := make([]artifactStore, len(indexes))
 	for i, index := range indexes {
 		artifacts[i] = artifactStore{index: index}
+	}
+
+	// Operator recovery uses the live cluster and refuses active identities.
+	maintenance := peerRecoveryHTTPHandler(indexes[0])
+	callRecovery := func(peer string) int {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/peers/"+peer+"/recover", strings.NewReader(`{"writer_fenced":true}`)).WithContext(ctx)
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		maintenance.ServeHTTP(response, request)
+		return response.Code
+	}
+	if status := callRecovery(stores[1].nodeID); status != http.StatusConflict {
+		t.Fatalf("active peer recovery status=%d", status)
+	}
+	var retired pendingRevision
+	if err := json.Unmarshal(historicalGenerationPending, &retired); err != nil {
+		t.Fatal(err)
+	}
+	retired.NodeID = "retired-peer"
+	if _, err := indexes[0].lifecycle.Reserve(ctx, retired.Record.BodyKey, retired.Record.BodyHash, retired.Request.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.PutIfAbsent(ctx, retired.Record.BodyKey, []byte("historic generation body")); err != nil {
+		t.Fatal(err)
+	}
+	result, err := stores[0].db.Execute(ctx, retired.Request)
+	if err != nil || result.Status != rhiza.MutationCommitted {
+		t.Fatalf("seed retired peer: %s %v", result.Status, err)
+	}
+	journal, err := json.Marshal(retired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.PutIfAbsent(ctx, "pending/"+revisionHash([]byte(retired.Request.RequestID)), journal); err != nil {
+		t.Fatal(err)
+	}
+	if status := callRecovery(retired.NodeID); status != http.StatusNoContent {
+		t.Fatalf("retired peer recovery status=%d, retry detail: %v", status, indexes[0].RecoverPeerNode(ctx, retired.NodeID))
+	}
+	if _, err := objects.Get(ctx, "pending/"+revisionHash([]byte(retired.Request.RequestID))); !errors.Is(err, errRevisionObjectNotFound) {
+		t.Fatalf("retired journal was not compacted: %v", err)
 	}
 
 	// Identical retries sent to different voters must return one revision.
@@ -337,22 +382,23 @@ func openArtifactHAQuorumStores(t *testing.T, ctx context.Context, endpoint *url
 	}
 	for i, id := range ids {
 		configs[i] = rhiza.Config{
-			ClusterID:          clusterID,
-			NodeID:             id,
-			DataDir:            dataDirs[i],
-			PeerAddr:           addresses[i],
-			PeerToken:          tokens[i],
-			AdminToken:         "artifact-ha-admin-token",
-			Members:            members,
-			ObjStoreProvider:   rhiza.ObjectStoreProviderS3,
-			ObjStoreEndpoint:   endpoint.Host,
-			ObjStoreBucket:     bucket,
-			ObjStorePrefix:     "ha-quorum-archive",
-			ObjStoreRegion:     "us-east-1",
-			ObjStoreInsecure:   true,
-			ObjStoreAccessKey:  accessKey,
-			ObjStoreSecretKey:  secretKey,
-			ObjStoreDurability: durability,
+			ClusterID:             clusterID,
+			NodeID:                id,
+			DataDir:               dataDirs[i],
+			PeerAddr:              addresses[i],
+			PeerToken:             tokens[i],
+			AdminToken:            "artifact-ha-admin-token",
+			EnableReconfiguration: true,
+			Members:               members,
+			ObjStoreProvider:      rhiza.ObjectStoreProviderS3,
+			ObjStoreEndpoint:      endpoint.Host,
+			ObjStoreBucket:        bucket,
+			ObjStorePrefix:        "ha-quorum-archive",
+			ObjStoreRegion:        "us-east-1",
+			ObjStoreInsecure:      true,
+			ObjStoreAccessKey:     accessKey,
+			ObjStoreSecretKey:     secretKey,
+			ObjStoreDurability:    durability,
 		}
 		if err := validateArtifactRuntimeConfig(configs[i], "ha-revision-content"); err != nil {
 			t.Fatalf("validate HA node %s: %v", id, err)

@@ -14,10 +14,13 @@ var journalFenceKey = revisionHash([]byte("galpi-journal-receipt-format-v1-downg
 var journalFenceData = []byte("galpi-journal-receipt-format-v1")
 var bodyKeyFenceKey = revisionHash([]byte("galpi-revision-body-key-format-v1-downgrade-fence"))
 var bodyKeyFenceData = []byte("galpi-revision-body-key-format-v1")
+var releaseLedgerFenceKey = revisionHash([]byte("galpi-release-ledger-format-v1-downgrade-fence"))
+var releaseLedgerFenceData = []byte("galpi-release-ledger-format-v1")
 
 func isDowngradeFence(key string, data []byte) bool {
 	return (key == journalFenceKey && bytes.Equal(data, journalFenceData)) ||
-		(key == bodyKeyFenceKey && bytes.Equal(data, bodyKeyFenceData))
+		(key == bodyKeyFenceKey && bytes.Equal(data, bodyKeyFenceData)) ||
+		(key == releaseLedgerFenceKey && bytes.Equal(data, releaseLedgerFenceData))
 }
 
 // ensureBodyKeyFence writes a record that v0.1.1 does not recognize.
@@ -131,5 +134,25 @@ func compactResolvedJournal(ctx context.Context, index *rhizaStore, objects revi
 		return err
 	}
 	deleteResolvedJournal(ctx, objects, pendingKind, resolvedKind, key)
+	return nil
+}
+
+// An older binary does not preserve ledger conflict outcomes. Fence it before
+// accepting ledger writes; the marker must accompany every retained archive.
+func ensureReleaseLedgerFence(ctx context.Context, index *rhizaStore, objects revisionObjects) error {
+	index.journalFenceMu.Lock()
+	defer index.journalFenceMu.Unlock()
+	if index.releaseLedgerFenceReady {
+		return nil
+	}
+	key := "resolved/" + releaseLedgerFenceKey
+	if err := objects.PutIfAbsent(ctx, key, releaseLedgerFenceData); err != nil {
+		return fmt.Errorf("write release ledger format fence: %w", err)
+	}
+	data, err := objects.Get(ctx, key)
+	if err != nil || !bytes.Equal(data, releaseLedgerFenceData) {
+		return errors.New("invalid release ledger format fence")
+	}
+	index.releaseLedgerFenceReady = true
 	return nil
 }

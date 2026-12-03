@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/mrchypark/galpi/internal/revision"
 	"github.com/mrchypark/rhiza"
@@ -28,51 +29,113 @@ func (s *revisionStore) hasCommittedGenerationReference(ctx context.Context, bod
 	return references[bodyKey], nil
 }
 
-// committedGenerationReferences validates all committed history before it
-// reports which requested body keys are referenced. A false result can lead to
-// deletion, so filtering the query by key would allow unrelated corruption to
-// go unnoticed.
+// A negative lookup authorizes deletion only after the entire history and
+// projection have passed validation at the current mutation epoch.
 func (s *revisionStore) committedGenerationReferences(ctx context.Context, bodyKeys []string) (map[string]bool, error) {
 	if s == nil || s.index == nil || s.index.db == nil {
 		return nil, errors.New("revision history is unavailable")
 	}
 	references := make(map[string]bool, len(bodyKeys))
-	for _, bodyKey := range bodyKeys {
-		if _, ok := revisionBodyGeneration(bodyKey); !ok {
+	for _, key := range bodyKeys {
+		if _, ok := revisionBodyGeneration(key); !ok {
 			return nil, errors.New("invalid generated revision body key")
 		}
-		references[bodyKey] = false
+		references[key] = false
 	}
+	s.index.referenceAuditMu.Lock()
+	defer s.index.referenceAuditMu.Unlock()
+	epoch, err := referenceEpoch(ctx, s.index)
+	if err != nil {
+		return nil, err
+	}
+	if !s.index.referenceAuditValid || s.index.referenceAuditEpoch != epoch {
+		if err := s.auditGenerationReferences(ctx); err != nil {
+			return nil, err
+		}
+		current, err := referenceEpoch(ctx, s.index)
+		if err != nil {
+			return nil, err
+		}
+		if current != epoch {
+			return nil, errors.New("revision history changed during reference audit; retain objects and retry")
+		}
+		s.index.referenceAuditEpoch = epoch
+		s.index.referenceAuditValid = true
+	}
+	for offset := 0; offset < len(bodyKeys); offset += generationReferencePageSize {
+		end := offset + generationReferencePageSize
+		if end > len(bodyKeys) {
+			end = len(bodyKeys)
+		}
+		args := make([]any, end-offset)
+		for i, key := range bodyKeys[offset:end] {
+			args[i] = key
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+		rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT DISTINCT body_key FROM galpi_revision_body_reference WHERE body_key IN (` + placeholders + `)`, Args: args, Consistency: s.index.readConsistency()})
+		if err != nil {
+			return nil, fmt.Errorf("read body reference index: %w", err)
+		}
+		for _, row := range rows.Rows {
+			if len(row) != 1 {
+				return nil, errors.New("invalid body reference index")
+			}
+			key, ok := row[0].(string)
+			if !ok {
+				return nil, errors.New("invalid body reference index")
+			}
+			if _, ok := references[key]; !ok {
+				return nil, errors.New("unexpected body reference index key")
+			}
+			references[key] = true
+		}
+	}
+	current, err := referenceEpoch(ctx, s.index)
+	if err != nil {
+		return nil, err
+	}
+	if current != epoch {
+		return nil, errors.New("revision history changed during reference lookup; retain objects and retry")
+	}
+	return references, nil
+}
 
+func (s *revisionStore) auditGenerationReferences(ctx context.Context) error {
 	var after [4]string
 	first := true
 	for {
 		query := rhiza.QueryRequest{Consistency: s.index.readConsistency()}
-		if first {
-			query.SQL = `SELECT workspace, product, document, revision, record FROM galpi_revision_history ORDER BY workspace, product, document, revision LIMIT ?`
-			query.Args = []any{int64(generationReferencePageSize)}
-		} else {
-			query.SQL = `SELECT workspace, product, document, revision, record FROM galpi_revision_history
-				WHERE workspace>? OR (workspace=? AND product>?) OR (workspace=? AND product=? AND document>?) OR (workspace=? AND product=? AND document=? AND revision>?)
-				ORDER BY workspace, product, document, revision LIMIT ?`
-			query.Args = []any{after[0], after[0], after[1], after[0], after[1], after[2], after[0], after[1], after[2], after[3], int64(generationReferencePageSize)}
+		query.SQL = `SELECT h.workspace,h.product,h.document,h.revision,h.record,r.body_key FROM galpi_revision_history h LEFT JOIN galpi_revision_body_reference r ON h.workspace=r.workspace AND h.product=r.product AND h.document=r.document AND h.revision=r.revision`
+		if !first {
+			query.SQL += ` WHERE h.workspace>? OR (h.workspace=? AND h.product>?) OR (h.workspace=? AND h.product=? AND h.document>?) OR (h.workspace=? AND h.product=? AND h.document=? AND h.revision>?)`
+			query.Args = []any{after[0], after[0], after[1], after[0], after[1], after[2], after[0], after[1], after[2], after[3]}
 		}
+		query.SQL += ` ORDER BY h.workspace,h.product,h.document,h.revision LIMIT ?`
+		query.Args = append(query.Args, int64(generationReferencePageSize))
 		rows, err := s.index.db.Query(ctx, query)
 		if err != nil {
-			return nil, fmt.Errorf("read committed revision history: %w", err)
+			return fmt.Errorf("audit committed revision history: %w", err)
 		}
 		for _, row := range rows.Rows {
-			workspace, product, document, id, record, err := generationReferenceRecord(row)
+			if len(row) != 6 {
+				return errors.New("invalid revision reference projection")
+			}
+			workspace, product, document, id, record, err := generationReferenceRecord(row[:5])
 			if err != nil {
-				return nil, err
+				return err
+			}
+			bodyKey, err := revisionBodyObjectKey(record)
+			if err != nil {
+				return err
+			}
+			projected, ok := row[5].(string)
+			if !ok || projected != bodyKey {
+				return errors.New("revision reference projection is missing or mismatched")
 			}
 			after = [4]string{workspace, product, document, id}
-			if _, ok := references[record.BodyKey]; ok {
-				references[record.BodyKey] = true
-			}
 		}
 		if len(rows.Rows) < generationReferencePageSize {
-			return references, nil
+			return nil
 		}
 		first = false
 	}

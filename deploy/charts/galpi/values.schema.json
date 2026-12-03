@@ -21,6 +21,9 @@
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "tempStorageSize": {"type": "string", "minLength": 1},
         "revisionMaxBytes": {"type": "integer", "minimum": 1, "maximum": 1073741824},
+        "revisionUploadTimeout": {"type": "string", "minLength": 1},
+        "revisionUploadConcurrency": {"type": "integer", "minimum": 1, "maximum": 4},
+        "blobCacheBytes": {"type": "integer", "minimum": 0, "maximum": 68719476736},
         "blobMaxBytes": {"type": "integer", "minimum": 1, "maximum": 1073741824},
         "durability": {"enum": ["async", "before-ack"]},
         "gc": {
@@ -63,6 +66,7 @@
           "required": ["enabled", "clusterID", "existingSecret", "clusterMembersKey", "peerTokensKey", "adminTokenKey", "peerPort", "topologySpread", "storage"],
           "properties": {
             "enabled": {"type": "boolean"},
+            "enableReconfiguration": {"type": "boolean"},
             "clusterID": {"type": "string"},
             "existingSecret": {"type": "string"},
             "clusterMembersKey": {"type": "string"},

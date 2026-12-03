@@ -108,12 +108,20 @@ spec:
               value: {{ .Values.artifact.gc.limit | quote }}
             - name: ARTIFACT_REVISION_MAX_BYTES
               value: {{ printf "%.0f" (float64 .Values.artifact.revisionMaxBytes) | quote }}
+            - name: ARTIFACT_REVISION_UPLOAD_TIMEOUT
+              value: {{ .Values.artifact.revisionUploadTimeout | quote }}
+            - name: ARTIFACT_REVISION_UPLOAD_CONCURRENCY
+              value: {{ .Values.artifact.revisionUploadConcurrency | quote }}
+            - name: ARTIFACT_BLOB_CACHE_BYTES
+              value: {{ printf "%.0f" (float64 .Values.artifact.blobCacheBytes) | quote }}
             - name: ARTIFACT_BLOB_MAX_BYTES
               value: {{ printf "%.0f" (float64 .Values.artifact.blobMaxBytes) | quote }}
             - name: ARTIFACT_RHIZA_MODE
               value: cluster
             - name: RHIZA_NODE_ID
               value: $(POD_NAME)
+            - name: RHIZA_ENABLE_RECONFIGURATION
+              value: {{ $rhizaCluster.enableReconfiguration | quote }}
             - name: RHIZA_CLUSTER_ID
               value: {{ $rhizaCluster.clusterID | quote }}
             - name: RHIZA_BIND_ADDR
@@ -304,6 +312,12 @@ spec:
               value: {{ .Values.artifact.gc.limit | quote }}
             - name: ARTIFACT_REVISION_MAX_BYTES
               value: {{ printf "%.0f" (float64 .Values.artifact.revisionMaxBytes) | quote }}
+            - name: ARTIFACT_REVISION_UPLOAD_TIMEOUT
+              value: {{ .Values.artifact.revisionUploadTimeout | quote }}
+            - name: ARTIFACT_REVISION_UPLOAD_CONCURRENCY
+              value: {{ .Values.artifact.revisionUploadConcurrency | quote }}
+            - name: ARTIFACT_BLOB_CACHE_BYTES
+              value: {{ printf "%.0f" (float64 .Values.artifact.blobCacheBytes) | quote }}
             - name: ARTIFACT_BLOB_MAX_BYTES
               value: {{ printf "%.0f" (float64 .Values.artifact.blobMaxBytes) | quote }}
             {{- if .Values.artifact.caConfigMap }}

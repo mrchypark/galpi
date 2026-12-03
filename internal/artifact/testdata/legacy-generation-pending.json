@@ -1,0 +1,59 @@
+{
+  "node_id": "galpi-1",
+  "request": {
+    "request_id": "revision-8726fecf54f81ba1-04b8e26591d720ec",
+    "statements": [
+      {
+        "sql": "UPDATE galpi_upload_generation SET generation=generation WHERE id=1 AND generation\u003e=? AND generation-?\u003c=?",
+        "args": [
+          0,
+          0,
+          2
+        ],
+        "expected_rows_affected": 1
+      },
+      {
+        "sql": "INSERT INTO galpi_revision_head(workspace,product,document,revision,parent,operation,record)\n\t\tSELECT ?,?,?,?,?,?,? WHERE (?='' OR EXISTS (SELECT 1 FROM galpi_revision_head WHERE workspace=? AND product=? AND document=?)) AND EXISTS (SELECT 1 FROM galpi_object_lifecycle WHERE body_key=? AND state='pending')\n\t\tON CONFLICT(workspace,product,document) DO UPDATE SET revision=excluded.revision,parent=excluded.parent,operation=excluded.operation,record=excluded.record WHERE galpi_revision_head.revision=excluded.parent",
+        "args": [
+          "w",
+          "artifact:c",
+          "doc",
+          "8726fecf54f81ba1d0d34d04e42432b9646ecbc8ed07467839d6b87691a0b59c",
+          "",
+          "legacy",
+          "{\"workspace\":\"w\",\"product\":\"artifact:c\",\"document\":\"doc\",\"parent\":\"\",\"operation\":\"legacy\",\"action\":\"artifact.write\",\"actor\":\"alice\",\"body_hash\":\"79fcc0aff61ea5b2b94b501cfca4eaef847c4c77f2381a581e0a2faa6659e3d6\",\"body_key\":\"enroute/v1/0/5cacefa6d7152d6642e444e7e2aa7dedcbf9603a5e6036a95dc4f0e02ecb40a9/bee1637472d252920d1d3ca53dca30ded07b03589fba30ecb30ef3ba0744a225/79fcc0aff61ea5b2b94b501cfca4eaef847c4c77f2381a581e0a2faa6659e3d6\"}",
+          "",
+          "w",
+          "artifact:c",
+          "doc",
+          "enroute/v1/0/5cacefa6d7152d6642e444e7e2aa7dedcbf9603a5e6036a95dc4f0e02ecb40a9/bee1637472d252920d1d3ca53dca30ded07b03589fba30ecb30ef3ba0744a225/79fcc0aff61ea5b2b94b501cfca4eaef847c4c77f2381a581e0a2faa6659e3d6"
+        ]
+      },
+      {
+        "sql": "UPDATE galpi_object_lifecycle SET state='referenced', reference_request=?\n\t\tWHERE body_key=? AND state='pending' AND EXISTS (\n\t\t\tSELECT 1 FROM galpi_revision_head WHERE workspace=? AND product=? AND document=? AND revision=? AND operation=?\n\t\t)",
+        "args": [
+          "revision-8726fecf54f81ba1-04b8e26591d720ec",
+          "enroute/v1/0/5cacefa6d7152d6642e444e7e2aa7dedcbf9603a5e6036a95dc4f0e02ecb40a9/bee1637472d252920d1d3ca53dca30ded07b03589fba30ecb30ef3ba0744a225/79fcc0aff61ea5b2b94b501cfca4eaef847c4c77f2381a581e0a2faa6659e3d6",
+          "w",
+          "artifact:c",
+          "doc",
+          "8726fecf54f81ba1d0d34d04e42432b9646ecbc8ed07467839d6b87691a0b59c",
+          "legacy"
+        ]
+      }
+    ]
+  },
+  "record": {
+    "workspace": "w",
+    "product": "artifact:c",
+    "document": "doc",
+    "parent": "",
+    "operation": "legacy",
+    "action": "artifact.write",
+    "actor": "alice",
+    "body_hash": "79fcc0aff61ea5b2b94b501cfca4eaef847c4c77f2381a581e0a2faa6659e3d6",
+    "body_key": "enroute/v1/0/5cacefa6d7152d6642e444e7e2aa7dedcbf9603a5e6036a95dc4f0e02ecb40a9/bee1637472d252920d1d3ca53dca30ded07b03589fba30ecb30ef3ba0744a225/79fcc0aff61ea5b2b94b501cfca4eaef847c4c77f2381a581e0a2faa6659e3d6"
+  },
+  "revision": "8726fecf54f81ba1d0d34d04e42432b9646ecbc8ed07467839d6b87691a0b59c",
+  "lifecycle_version": 3
+}

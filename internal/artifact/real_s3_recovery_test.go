@@ -125,6 +125,19 @@ func TestArtifactRealS3Recovery(t *testing.T) {
 	if _, err := release.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "gc-crash", References: []ArtifactReleaseReference{}}); err != nil {
 		t.Fatalf("retry after compaction crash: %v", err)
 	}
+	closeRuntime()
+	closed = true
+	if err := realS3CrashAtReleaseIntent(ctx, data, bucket, prefix, "ledger"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(data); err != nil {
+		t.Fatal(err)
+	}
+	revisions, release, closeRuntime = artifactRecoveryRuntime(t, ctx, cfg)
+	closed = false
+	if got, err := release.CreateRelease(ctx, "w", "pages", artifactReleaseManifest{ID: "ledger-crash", References: []ArtifactReleaseReference{}}); err != nil || got.ID != "ledger-crash" {
+		t.Fatalf("ledger retry after SIGKILL: %+v %v", got, err)
+	}
 	// Seed the old flat paired journal and null empty-release representation,
 	// then prove migration from the real archive without editing its bytes.
 	legacy, legacyData := pendingReleaseForTest(t, "w", "pages", artifactReleaseManifest{ID: "legacy-empty", References: nil})
@@ -238,6 +251,9 @@ func TestArtifactRealS3Recovery(t *testing.T) {
 		}
 		return response, errors.New("injected SQL acknowledgement loss")
 	}
+	release.resolve = func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error) {
+		return rhiza.ResolveExecuteResult{}, errors.New("simulated confirmation unavailable")
+	}
 	if _, err := release.ActivateRelease(ctx, "w", "pages", "r2", 3, "lost-sql-ack"); err == nil {
 		t.Fatal("accepted a lost SQL acknowledgement")
 	}
@@ -323,10 +339,24 @@ func TestArtifactRealS3RecoveryCrashProcess(t *testing.T) {
 	case "compaction":
 		release.objects = realS3CompactionCrash{revisionObjects: revisions.objects}
 		id = "gc-crash"
+	case "ledger":
+		id = "ledger-crash"
+		execute := release.execute
+		release.execute = func(ctx context.Context, request rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+			result, err := execute(ctx, request)
+			if err == nil && result.Status == rhiza.MutationCommitted {
+				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			}
+			return result, err
+		}
 	default:
 		t.Fatal("invalid crash helper mode")
 	}
-	_, _ = release.CreateRelease(context.Background(), "w", "pages", artifactReleaseManifest{ID: id, References: []ArtifactReleaseReference{}})
+	if mode == "ledger" {
+		_, _ = release.CreateRelease(context.Background(), "w", "pages", artifactReleaseManifest{ID: id, References: []ArtifactReleaseReference{}})
+	} else {
+		_, _ = createLegacyReleaseForTest(t, context.Background(), release, "w", "pages", artifactReleaseManifest{ID: id, References: []ArtifactReleaseReference{}})
+	}
 	t.Fatal("crash helper did not stop at the durable boundary")
 }
 

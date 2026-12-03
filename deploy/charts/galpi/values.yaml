@@ -10,6 +10,9 @@ artifact:
   port: 8101
   tempStorageSize: 2Gi
   revisionMaxBytes: 3145728
+  revisionUploadTimeout: 30m
+  revisionUploadConcurrency: 1
+  blobCacheBytes: 0
   blobMaxBytes: 268435456
   durability: async
   gc:
@@ -33,6 +36,7 @@ networkPolicy:
 rhiza:
   cluster:
     enabled: false
+    enableReconfiguration: false
     clusterID: ""
     existingSecret: ""
     clusterMembersKey: cluster-members

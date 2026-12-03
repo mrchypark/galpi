@@ -95,7 +95,7 @@ func TestArtifactRecoveryPendingFaultsCloud(t *testing.T) {
 			}
 			rf := &cloudFailReleaseIntent{revisionObjects: base, fail: true}
 			release.objects = rf
-			if _, err := release.CreateRelease(ctx, "w", "c", artifactReleaseManifest{ID: "before", References: []ArtifactReleaseReference{}}); err == nil {
+			if _, err := createLegacyReleaseForTest(t, ctx, release, "w", "c", artifactReleaseManifest{ID: "before", References: []ArtifactReleaseReference{}}); err == nil {
 				t.Fatal("expected pre-write release failure")
 			}
 			release.objects = base
@@ -104,7 +104,7 @@ func TestArtifactRecoveryPendingFaultsCloud(t *testing.T) {
 			}
 			lost := &releaseLostAckObjects{revisionObjects: base}
 			release.objects = lost
-			if _, err := release.CreateRelease(ctx, "w", "c", artifactReleaseManifest{ID: "lost", References: []ArtifactReleaseReference{{Name: "home", Revision: second}}}); err == nil {
+			if _, err := createLegacyReleaseForTest(t, ctx, release, "w", "c", artifactReleaseManifest{ID: "lost", References: []ArtifactReleaseReference{{Name: "home", Revision: second}}}); err == nil {
 				t.Fatal("expected lost release acknowledgement")
 			}
 			closeRuntime()

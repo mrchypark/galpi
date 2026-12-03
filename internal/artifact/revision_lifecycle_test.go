@@ -152,13 +152,17 @@ func TestRevisionReadyRejectsMissingPendingWithoutMatchingReceipt(t *testing.T) 
 			revisions.execute = func(context.Context, rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
 				return rhiza.ExecuteResponse{}, errors.New("lost acknowledgement")
 			}
-			if _, err := revisions.Append(ctx, lifecycleRevisionRecord("missing-pending-"+test.name), []byte("body")); err == nil {
+			record := lifecycleRevisionRecord("missing-pending-" + test.name)
+			if _, err := revisions.Append(ctx, record, []byte("body")); err == nil {
 				t.Fatal("append accepted a lost acknowledgement")
 			}
-			if revisions.pending == nil {
+			revisions.flightsMu.Lock()
+			flight := revisions.flights[revisionOperationFor(record)]
+			revisions.flightsMu.Unlock()
+			if flight == nil || flight.pending == nil {
 				t.Fatal("append did not retain pending revision")
 			}
-			key := revisionHash([]byte(revisions.pending.Request.RequestID))
+			key := revisionHash([]byte(flight.pending.Request.RequestID))
 			if err := objects.Delete(ctx, "pending/"+key); err != nil {
 				t.Fatal(err)
 			}
