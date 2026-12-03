@@ -56,6 +56,13 @@ func newSharedRevisionStore(ctx context.Context, store *rhizaStore, cfg rhiza.Co
 	if err != nil {
 		return nil, nil, err
 	}
+	objects, err = configureRevisionBodyStore(ctx, store, objects, contentPrefix)
+	if err != nil {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return nil, nil, err
+	}
 	index, err := newRevisionStore(ctx, store, objects)
 	if err != nil {
 		if closer != nil {

@@ -24,6 +24,10 @@ artifact:
   objectConfigKey: object-store.json
   objectPrefix: ""
   caConfigMap: ""
+  drive:
+    configSecret: ""
+    configKey: drive.json
+    authSecret: ""
 
 startupProbe:
   periodSeconds: 3
