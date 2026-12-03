@@ -50,3 +50,30 @@ streamed bodies, immutable-write collisions, and archive recovery. Emulator
 results do not establish production-cloud parity. See
 [the service limits](artifact-service.md) for temporary-disk capacity and
 concurrency settings.
+
+## CI revision-body comparison
+
+The [Performance workflow](../.github/workflows/performance.yml) records a
+component comparison on GitHub-hosted Ubuntu runners. It uses the Go version
+declared in `go.mod`,
+`GOMAXPROCS=1`, `GOGC=100`, eight alternating paired rounds, and 30 iterations
+per measurement. Each path receives the same prebuilt deterministic logical
+body (1 MiB, 3 MiB, or 16 MiB), and validates its SHA-256 result. JSON encoding
+is outside the timed baseline; binary staging creates and closes a temporary
+file for each iteration without `fsync`.
+
+The workflow retains raw logs, environment details, source commit, summary,
+and wall-time and allocation measurements. Its summary reports median, p10, p90,
+and the paired speed ratio. It has no timing pass or fail threshold while
+history is collected. Test and runner errors fail the workflow.
+
+These results compare local component work under the recorded CI runner
+conditions. They do not measure full-service latency, durable-write latency,
+object-storage or cloud-provider behavior, concurrency scaling, or production
+throughput.
+
+Run it manually from `main` with:
+
+```sh
+gh workflow run performance.yml --ref main
+```
