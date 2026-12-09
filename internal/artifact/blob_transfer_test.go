@@ -131,6 +131,70 @@ func TestBlobChunkedUploadRequiresEveryPart(t *testing.T) {
 	}
 }
 
+func TestBlobChunkedUploadLargeSequence(t *testing.T) {
+	h, _ := newBlobTestHandler(t, "8388608")
+	handler := h.(*blobHTTPHandler)
+	handler.transferConfig.PartSize = 1 << 20
+	handler.transferConfig.MinPartSize = 1 << 20
+	body := bytes.Repeat([]byte("chunked-contract-"), (2*1024*1024)/16+1)
+	init := initBlobTestUpload(t, handler, blobInitRequest{SHA256: blobTestHash(string(body)), Size: int64(len(body)), PartSize: 1 << 20, Mode: "proxy"})
+	for i, part := range init.Parts {
+		start := i * (1 << 20)
+		end := start + (1 << 20)
+		if end > len(body) {
+			end = len(body)
+		}
+		putBlobTestPart(t, handler, part.URL, body[start:end])
+	}
+	if w := completeBlobTestUpload(t, handler, "alpha", init.UploadID); w.Code != http.StatusCreated {
+		t.Fatalf("large complete status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+type eofBoundaryStore struct{ *blobMemoryStore }
+
+func (s eofBoundaryStore) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
+	r, err := s.blobMemoryStore.openStagedObject(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(r)
+	_ = r.Close()
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(&eofBoundaryReader{data: data}), nil
+}
+
+type eofBoundaryReader struct{ data []byte }
+
+func (r *eofBoundaryReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestBlobPartSequenceReaderContinuesAfterBoundaryEOF(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	id := "0123456789abcdef0123456789abcdef"
+	objects.objects[blobUploadPartKey("alpha", id, 1)] = []byte("abcd")
+	objects.objects[blobUploadPartKey("alpha", id, 2)] = []byte("efgh")
+	reader := &blobPartSequenceReader{ctx: context.Background(), store: eofBoundaryStore{objects}, workspace: "alpha", id: id, parts: 2, size: 8, partSize: 4}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "abcdefgh" {
+		t.Fatalf("sequence=%q", data)
+	}
+}
+
 func TestBlobLargeRangeStreamsWithoutVerifiedSpool(t *testing.T) {
 	objects := &blobMemoryStore{objects: map[string][]byte{}}
 	body := []byte("0123456789abcdef")

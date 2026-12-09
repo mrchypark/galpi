@@ -606,10 +606,24 @@ func (r *blobPartSequenceReader) Read(p []byte) (int, error) {
 		}
 		n, err := r.current.Read(p)
 		r.offset += int64(n)
-		if err != nil && errors.Is(err, io.EOF) && r.offset < partEnd {
-			return n, io.ErrUnexpectedEOF
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				return n, err
+			}
+			if r.offset < partEnd {
+				return n, io.ErrUnexpectedEOF
+			}
+			if r.offset >= r.size {
+				return n, io.EOF
+			}
+			if n > 0 {
+				return n, nil
+			}
+			_ = r.current.Close()
+			r.current = nil
+			continue
 		}
-		return n, err
+		return n, nil
 	}
 }
 
