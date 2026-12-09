@@ -229,7 +229,7 @@ cat "$strict_log"
 [ "$status" -eq 0 ] || exit "$status"
 crash_log="$logdir/cloud-contract-$runid-sigkill-recovery.log"
 status=0
-docker --context "$docker_context" exec -e GALPI_TEST_REAL_S3_ENDPOINT=http://127.0.0.1:4566 -e GALPI_TEST_REAL_S3_ACCESS_KEY=test -e GALPI_TEST_REAL_S3_SECRET_KEY=test "$s3_id" /tmp/artifact-contract.test -test.run '^TestArtifactRealS3Recovery$' -test.count=1 -test.v >"$crash_log" 2>&1 || status=$?
+docker --context "$docker_context" exec -e GALPI_TEST_REAL_S3_ENDPOINT=http://127.0.0.1:4566 -e GALPI_TEST_REAL_S3_ACCESS_KEY=test -e GALPI_TEST_REAL_S3_SECRET_KEY=test "$s3_id" /tmp/artifact-contract.test -test.run '^(TestArtifactRealS3Recovery|TestBlobDirectS3Contract)$' -test.count=1 -test.v >"$crash_log" 2>&1 || status=$?
 cat "$crash_log"
 [ "$status" -eq 0 ] || exit "$status"
 exit "$status"
