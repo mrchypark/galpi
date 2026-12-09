@@ -44,11 +44,64 @@ bytes as the request body. The response identifies the content by SHA-256.
 ranges. Blobs are immutable and scoped by workspace; this scope is not access
 control. The service does not automatically delete blobs.
 
+### Large blob transfers
+
+For blobs above the gateway request limit, use the upload session API:
+
+- `POST /api/v1/blobs/workspaces/{workspace}/uploads/init` with
+  `{"sha256":"...","size":N,"part_size":N,"mode":"auto"}` creates a
+  session. `mode` is `auto`, `direct`, or `proxy`. The response lists part URLs
+  with matching `ETag` headers when direct storage URLs are available, or
+  gateway part URLs for the proxy fallback. The response also reports
+  `part_size`, `parts`, `direct`, `expires_at`, and `existing`.
+- `PUT` each part URL with exactly the part bytes. Gateway part uploads return
+  `204 No Content` and an `ETag` with the part SHA-256.
+- `POST /api/v1/blobs/workspaces/{workspace}/uploads/{upload_id}/complete` with
+  `{"sha256":"...","parts":[{"number":1,"etag":"..."}]}` commits the blob.
+  Direct S3 multipart uploads require every part number and ETag. GCS and
+  Azure use a single signed `PUT`. Complete verifies the declared SHA-256 and
+  size, writes the receipt, and returns `201 Created`, or `200 OK` when the
+  immutable blob already exists.
+- `DELETE /api/v1/blobs/workspaces/{workspace}/uploads/{upload_id}` aborts the
+  session and removes proxy parts or the storage multipart upload.
+- `GET /api/v1/blobs/workspaces/{workspace}/{sha256}/download-url` returns
+  `{"url":"...","expires_at":"...","size":N}` when the storage provider can
+  sign a download URL. Otherwise it returns `501 Not Implemented` and clients
+  use the ranged read endpoint.
+
+S3-compatible storage uses SigV4 multipart upload URLs. Set
+`ARTIFACT_BLOB_S3_PUBLIC_ENDPOINT` to the browser-reachable origin, for example
+`https://s3.dev.example.com`, when Galpi talks to an internal service address.
+Signing with the internal host causes `SignatureDoesNotMatch` at the browser.
+GCS and Azure use a single signed upload URL up to 5 GB; larger objects use the
+gateway part fallback. GCS signing requires credentials with a private key or a
+signing function. Azure direct URLs require an account key. Without those
+credentials, `auto` mode uses gateway part uploads.
+
+Google Drive body storage uses the gateway part fallback and accepts blobs up
+to 1 GiB. Files above that limit need an S3, GCS, or Azure body store.
+
+Browsers that upload or download directly need bucket CORS rules for `PUT`,
+`GET`, and `HEAD`, including the `ETag` response header. For S3-compatible
+gateways, expose `ETag` with `Access-Control-Expose-Headers: ETag` so multipart
+completion can send part ETags back to Galpi.
+
+`ARTIFACT_BLOB_UPLOAD_TTL` sets the upload session and URL lifetime from `1m`
+to `24h` (default `15m`). `ARTIFACT_BLOB_DOWNLOAD_URL_TTL` sets the download URL
+lifetime from `1m` to `1h` (default `5m`). `ARTIFACT_BLOB_PART_SIZE` sets the
+default part size from 1 MiB to 5 GiB. `ARTIFACT_BLOB_DIRECT_TRANSFER=false`
+disables signed URLs and forces gateway parts. Upload sessions and proxy parts
+are stored under the artifact prefix so any replica can continue them. Aborted
+sessions remove their parts. An abandoned session expires after its TTL and can
+be removed with the same abort endpoint until then.
+
 Set `ARTIFACT_REVISION_MAX_BYTES` and `ARTIFACT_BLOB_MAX_BYTES` to configure
 the maximum binary revision and uploaded blob sizes in bytes. Defaults are
-3 MiB and 256 MiB. Each accepts an integer from 1 to 1 GiB. Lowering the blob
-upload limit does not prevent reads of blobs already stored within the 1 GiB
-maximum. Lowering the revision upload limit also preserves reads of previously
+3 MiB and 256 MiB. The revision limit accepts an integer from 1 to 1 GiB. The
+blob limit accepts an integer from 1 to 5 TiB. A single-request blob upload is
+still capped at 1 GiB; larger blobs use upload sessions. Lowering the blob
+upload limit does not prevent reads of blobs already stored under the previous
+limit. Lowering the revision upload limit also preserves reads of previously
 stored revisions up to the 1 GiB maximum.
 
 Revision uploads have a configurable whole-request deadline and admission limit.
@@ -89,12 +142,14 @@ curl --fail-with-body -X PUT \
   'http://127.0.0.1:8101/api/v1/artifact/workspaces/demo/collections/pages/artifacts/home'
 ```
 
-Blob transfers stage data on local temporary storage. The service allows two
-concurrent transfers and verifies a whole blob before serving it, even for a
-range request. Reserve at least twice the maximum existing blob size for the
-temporary directory. The Helm chart defaults to 2 GiB and exposes
-`artifact.tempStorageSize`; increase it when needed. Uploads have a 30-minute
-read deadline.
+Blob transfers up to 1 GiB stage data on local temporary storage. The service
+allows two concurrent transfers and verifies a whole blob before serving it,
+even for a range request. Reserve at least twice the verified blob size for the
+temporary directory. Larger blobs stream ranges directly from object storage
+after upload-time verification and do not need a full local copy. The Helm
+chart defaults to 2 GiB and exposes `artifact.tempStorageSize`; increase it when
+needed. Uploads have a 30-minute read deadline per request. Use ranged reads or
+a download URL when the gateway response limit is below the object size.
 
 Set `ARTIFACT_BLOB_CACHE_BYTES` to a byte capacity from 0 to 64 GiB to enable
 a process-local verified blob cache. The default is 0 (disabled). Each miss

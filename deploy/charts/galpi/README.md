@@ -27,7 +27,9 @@ disk space, including for integrity verification. Size this volume for the
 configured maximum transfer size and available node storage.
 `artifact.revisionMaxBytes` and `artifact.blobMaxBytes` set the respective
 body limits in bytes. They default to 3145728 (3 MiB) and 268435456
-(256 MiB), and each accepts values from 1 through 1073741824 (1 GiB).
+(256 MiB). Revision bodies accept values from 1 through 1073741824 (1 GiB).
+Blob bodies accept values from 1 through 5497558138880 (5 TiB); a single
+request remains limited to 1 GiB and larger blobs use upload sessions.
 
 ## Optional Google Drive bodies
 

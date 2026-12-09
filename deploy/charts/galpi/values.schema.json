@@ -24,7 +24,7 @@
         "revisionUploadTimeout": {"type": "string", "minLength": 1},
         "revisionUploadConcurrency": {"type": "integer", "minimum": 1, "maximum": 4},
         "blobCacheBytes": {"type": "integer", "minimum": 0, "maximum": 68719476736},
-        "blobMaxBytes": {"type": "integer", "minimum": 1, "maximum": 1073741824},
+        "blobMaxBytes": {"type": "integer", "minimum": 1, "maximum": 5497558138880},
         "durability": {"enum": ["async", "before-ack"]},
         "gc": {
           "type": "object",

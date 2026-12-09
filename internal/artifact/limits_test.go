@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/mrchypark/galpi/internal/revision"
@@ -14,12 +15,13 @@ import (
 
 func TestArtifactBodyLimits(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		read func() (int64, error)
-		want int64
+		name    string
+		read    func() (int64, error)
+		want    int64
+		maximum int64
 	}{
-		{"ARTIFACT_REVISION_MAX_BYTES", artifactRevisionBodyLimit, 3 << 20},
-		{"ARTIFACT_BLOB_MAX_BYTES", artifactBlobBodyLimit, 256 << 20},
+		{"ARTIFACT_REVISION_MAX_BYTES", artifactRevisionBodyLimit, 3 << 20, maxConfiguredBodyBytes},
+		{"ARTIFACT_BLOB_MAX_BYTES", artifactBlobBodyLimit, 256 << 20, maxConfiguredBlobBytes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(tc.name, "")
@@ -29,7 +31,7 @@ func TestArtifactBodyLimits(t *testing.T) {
 			if got, err := tc.read(); err != nil || got != tc.want {
 				t.Fatalf("default = %d, %v; want %d", got, err, tc.want)
 			}
-			for _, value := range []string{"", "0", "-1", "1073741825", "2MiB"} {
+			for _, value := range []string{"", "0", "-1", strconv.FormatInt(tc.maximum+1, 10), "2MiB"} {
 				t.Setenv(tc.name, value)
 				if _, err := tc.read(); err == nil {
 					t.Fatalf("accepted invalid value %q", value)

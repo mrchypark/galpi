@@ -102,14 +102,16 @@ func newRevisionObjectsWithLimit(ctx context.Context, cfg rhiza.Config, prefix s
 		if err != nil {
 			return nil, nil, fmt.Errorf("create S3 revision client: %w", err)
 		}
-		return &s3RevisionObjects{client: client, bucket: cfg.ObjStoreBucket, prefix: prefix, limit: limit}, nil, nil
+		return &s3RevisionObjects{client: client, bucket: cfg.ObjStoreBucket, prefix: prefix, limit: limit, creds: creds, region: cfg.ObjStoreRegion}, nil, nil
 	case "azure":
 		var client *azblob.Client
+		var sasCred *azblob.SharedKeyCredential
 		var err error
 		if cfg.ObjStoreAzureTenantID != "" || cfg.ObjStoreAzureClientID != "" || cfg.ObjStoreAzureClientSecret != "" || cfg.ObjStoreAzureUserAssignedID != "" {
 			return nil, nil, errors.New("Azure revision storage requires a connection string, account key, or default credentials")
 		}
 		if cfg.ObjStoreAzureConnectionString != "" {
+			sasCred, _ = azureSharedKeyCredentialFromConnectionString(cfg.ObjStoreAzureConnectionString)
 			client, err = azblob.NewClientFromConnectionString(cfg.ObjStoreAzureConnectionString, nil)
 		} else if cfg.ObjStoreAzureStorageAccount == "" {
 			return nil, nil, errors.New("Azure revision storage requires an account or connection string")
@@ -117,6 +119,7 @@ func newRevisionObjectsWithLimit(ctx context.Context, cfg rhiza.Config, prefix s
 			var key *azblob.SharedKeyCredential
 			key, err = azblob.NewSharedKeyCredential(cfg.ObjStoreAzureStorageAccount, cfg.ObjStoreAzureStorageAccountKey)
 			if err == nil {
+				sasCred = key
 				client, err = azblob.NewClientWithSharedKeyCredential("https://"+cfg.ObjStoreAzureStorageAccount+".blob.core.windows.net/", key, nil)
 			}
 		} else {
@@ -129,8 +132,31 @@ func newRevisionObjectsWithLimit(ctx context.Context, cfg rhiza.Config, prefix s
 		if err != nil {
 			return nil, nil, errors.New("create Azure revision client failed")
 		}
-		return &azureRevisionObjects{client: client, bucket: cfg.ObjStoreBucket, prefix: prefix, limit: limit}, nil, nil
+		return &azureRevisionObjects{client: client, bucket: cfg.ObjStoreBucket, prefix: prefix, limit: limit, sasCred: sasCred}, nil, nil
 	default:
 		return nil, nil, errors.New("unsupported revision object provider")
 	}
+}
+
+// azureSharedKeyCredentialFromConnectionString extracts the account name and
+// key that the Azure SDK already accepted through the connection string. The
+// SAS signer needs the key material separately.
+func azureSharedKeyCredentialFromConnectionString(value string) (*azblob.SharedKeyCredential, error) {
+	var account, key string
+	for _, field := range strings.Split(value, ";") {
+		name, fieldValue, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(name) {
+		case "AccountName":
+			account = strings.TrimSpace(fieldValue)
+		case "AccountKey":
+			key = strings.TrimSpace(fieldValue)
+		}
+	}
+	if account == "" || key == "" {
+		return nil, errors.New("Azure connection string has no account key for signing")
+	}
+	return azblob.NewSharedKeyCredential(account, key)
 }

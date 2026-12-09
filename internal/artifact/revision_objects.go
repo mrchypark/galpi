@@ -14,6 +14,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 )
@@ -34,12 +35,15 @@ type s3RevisionObjects struct {
 	bucket string
 	prefix string
 	limit  int64
+	creds  *credentials.Credentials
+	region string
 }
 type azureRevisionObjects struct {
-	client *azblob.Client
-	bucket string
-	prefix string
-	limit  int64
+	client  *azblob.Client
+	bucket  string
+	prefix  string
+	limit   int64
+	sasCred *azblob.SharedKeyCredential
 }
 
 func revisionObjectKey(prefix, key string) (string, error) {
