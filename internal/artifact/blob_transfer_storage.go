@@ -576,7 +576,7 @@ func (p *gcsBlobPresigner) beginDirect(ctx context.Context, session blobUploadSe
 	if err != nil {
 		return "", nil, err
 	}
-	value, err := p.store.client.Bucket(p.store.bucket).SignedURL(name, &storage.SignedURLOptions{Method: http.MethodPut, Expires: time.Now().Add(ttl), ContentType: "application/octet-stream", Scheme: storage.SigningSchemeV4})
+	value, err := p.signedURL(name, http.MethodPut, ttl, "application/octet-stream")
 	if err != nil {
 		return "", nil, err
 	}
@@ -594,7 +594,18 @@ func (p *gcsBlobPresigner) downloadURL(ctx context.Context, workspace, hash stri
 	if err != nil {
 		return "", err
 	}
-	return p.store.client.Bucket(p.store.bucket).SignedURL(name, &storage.SignedURLOptions{Method: http.MethodGet, Expires: time.Now().Add(ttl), Scheme: storage.SigningSchemeV4})
+	return p.signedURL(name, http.MethodGet, ttl, "")
+}
+
+func (p *gcsBlobPresigner) signedURL(name, method string, ttl time.Duration, contentType string) (string, error) {
+	opts := &storage.SignedURLOptions{Method: method, Expires: time.Now().Add(ttl), Scheme: storage.SigningSchemeV4, Insecure: p.store.signingInsecure}
+	if contentType != "" {
+		opts.ContentType = contentType
+	}
+	if p.store.signingEmail != "" && len(p.store.signingKey) > 0 {
+		opts.GoogleAccessID, opts.PrivateKey = p.store.signingEmail, p.store.signingKey
+	}
+	return p.store.client.Bucket(p.store.bucket).SignedURL(name, opts)
 }
 
 type azureBlobPresigner struct{ store azureBlobStore }

@@ -2,6 +2,7 @@ package artifact
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -78,14 +79,25 @@ func newRevisionObjectsWithLimit(ctx context.Context, cfg rhiza.Config, prefix s
 	switch cfg.ObjStoreProvider {
 	case "gcs":
 		var opts []option.ClientOption
+		var signingEmail string
+		var signingKey []byte
 		if cfg.ObjStoreServiceAccount != "" {
 			opts = append(opts, option.WithCredentialsJSON([]byte(cfg.ObjStoreServiceAccount)))
+			var serviceAccount struct {
+				ClientEmail string `json:"client_email"`
+				PrivateKey  string `json:"private_key"`
+			}
+			if err := json.Unmarshal([]byte(cfg.ObjStoreServiceAccount), &serviceAccount); err == nil {
+				signingEmail, signingKey = serviceAccount.ClientEmail, []byte(serviceAccount.PrivateKey)
+			}
 		}
 		client, err := storage.NewClient(ctx, opts...)
 		if err != nil {
 			return nil, nil, errors.New("create GCS revision client failed")
 		}
-		return &gcsRevisionObjects{client: client, bucket: cfg.ObjStoreBucket, prefix: prefix, limit: limit}, client, nil
+		emulator := strings.TrimSpace(os.Getenv("STORAGE_EMULATOR_HOST"))
+		insecure := emulator != "" && !strings.HasPrefix(emulator, "https://")
+		return &gcsRevisionObjects{client: client, bucket: cfg.ObjStoreBucket, prefix: prefix, limit: limit, signingEmail: signingEmail, signingKey: signingKey, signingInsecure: insecure}, client, nil
 	case "s3":
 		if (cfg.ObjStoreAccessKey == "") != (cfg.ObjStoreSecretKey == "") || (cfg.ObjStoreSessionToken != "" && cfg.ObjStoreAccessKey == "") {
 			return nil, nil, errors.New("S3 revision storage credentials are incomplete")

@@ -25,10 +25,13 @@ const rawObjectLimit = 256 << 20
 var errRevisionObjectNotFound = errors.New("revision object not found")
 
 type gcsRevisionObjects struct {
-	client *storage.Client
-	bucket string
-	prefix string
-	limit  int64
+	client          *storage.Client
+	bucket          string
+	prefix          string
+	limit           int64
+	signingEmail    string
+	signingKey      []byte
+	signingInsecure bool
 }
 type s3RevisionObjects struct {
 	client *minio.Client
