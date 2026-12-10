@@ -630,14 +630,17 @@ func (h *blobHTTPHandler) completeProxyUpload(ctx context.Context, session blobU
 	digest := sha256.New()
 	reader := &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
 	if _, err := io.Copy(digest, reader); err != nil {
+		_ = reader.Close()
 		return false, err
 	}
+	_ = reader.Close()
 	if hex.EncodeToString(digest.Sum(nil)) != session.SHA256 {
 		return false, errBlobDigestMismatch
 	}
 	reader = &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
 	digest = sha256.New()
 	created, err := h.transfer.putFinalObject(ctx, blobLogicalKey(session.Workspace, session.SHA256), &hashingReadSeeker{rs: reader, hash: digest}, session.Size)
+	_ = reader.Close()
 	if err != nil {
 		return false, err
 	}

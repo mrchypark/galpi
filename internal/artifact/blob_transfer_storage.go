@@ -175,6 +175,9 @@ func (s *gcsRevisionObjects) publishStagedObject(ctx context.Context, stagingKey
 	if err != nil {
 		return false, err
 	}
+	if attrs == nil {
+		return false, errors.New("GCS published object metadata is missing")
+	}
 	if attrs.Size != size {
 		_ = s.deleteStagedObject(ctx, finalKey)
 		return false, errors.New("GCS published object size mismatch")
