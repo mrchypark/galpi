@@ -164,7 +164,8 @@ a download URL when the gateway response limit is below the object size.
 Large reads pin the provider ETag or generation recorded at commit time when the
 provider exposes one. The service does not rehash the full object for every
 range request. Enable bucket versioning or provider integrity features when
-storage-level corruption must also be detected.
+storage-level corruption must also be detected. A large blob without commit
+metadata triggers one full verification before its first range response.
 
 Set `ARTIFACT_BLOB_CACHE_BYTES` to a byte capacity from 0 to 64 GiB to enable
 a process-local verified blob cache. The default is 0 (disabled). Each miss

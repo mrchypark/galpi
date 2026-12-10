@@ -321,14 +321,6 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		http.Error(w, "sha256 and a positive size are required", http.StatusBadRequest)
 		return
 	}
-	if request.Size > h.limit {
-		http.Error(w, "blob size is outside the configured limit", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if request.Size > h.transfer.maxTransferSize() {
-		http.Error(w, "blob size is outside the provider transfer limit", http.StatusRequestEntityTooLarge)
-		return
-	}
 	if request.Mode != "" && request.Mode != "auto" && request.Mode != "direct" && request.Mode != "proxy" {
 		http.Error(w, "mode must be auto, direct, or proxy", http.StatusBadRequest)
 		return
@@ -349,7 +341,14 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		blobStoreError(w, err)
 		return
 	}
-
+	if request.Size > h.limit {
+		http.Error(w, "blob size is outside the configured limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if request.Size > h.transfer.maxTransferSize() {
+		http.Error(w, "blob size is outside the provider transfer limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 	now := time.Now().UTC()
 	direct := h.presign != nil && request.Mode != "proxy" && request.Size <= h.presign.directMaxSize()
 	if request.Mode == "direct" && !direct {
