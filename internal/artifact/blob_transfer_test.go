@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -179,6 +180,25 @@ type eofBoundaryStore struct{ *blobMemoryStore }
 
 type failingBlobPresigner struct{}
 
+type mutatingPartStore struct {
+	*blobMemoryStore
+	mu    sync.Mutex
+	opens map[string]int
+}
+
+func (s *mutatingPartStore) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.opens[key]++
+	count := s.opens[key]
+	s.mu.Unlock()
+	r, err := s.blobMemoryStore.openStagedObject(ctx, key)
+	if err != nil || count == 1 || !strings.HasSuffix(key, "/parts/00001") {
+		return r, err
+	}
+	_ = r.Close()
+	return io.NopCloser(strings.NewReader("wxyz")), nil
+}
+
 func (failingBlobPresigner) directMaxSize() int64 { return maxConfiguredBlobBytes }
 func (failingBlobPresigner) beginDirect(context.Context, blobUploadSession, time.Duration) (string, []blobUploadPart, error) {
 	return "", nil, errors.New("presign unavailable")
@@ -264,6 +284,28 @@ func TestBlobProxyCompleteFallsBackToExistingFinal(t *testing.T) {
 	}
 	if objects.objects[blobUploadSessionKey("alpha", id)] != nil {
 		t.Fatal("fallback complete left the session behind")
+	}
+}
+
+func TestBlobProxyCompleteDetectsPartMutation(t *testing.T) {
+	base := &blobMemoryStore{objects: map[string][]byte{}}
+	store := &mutatingPartStore{blobMemoryStore: base, opens: map[string]int{}}
+	body := []byte("abcdefgh")
+	hash := blobTestHash(string(body))
+	id := "0123456789abcdef0123456789abcdef"
+	session := blobUploadSession{Version: 1, Workspace: "alpha", SHA256: hash, Size: 8, PartSize: 4, Parts: 2, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	raw, _ := json.Marshal(session)
+	base.objects[blobUploadSessionKey("alpha", id)] = raw
+	base.objects[blobUploadPartKey("alpha", id, 1)] = []byte("abcd")
+	base.objects[blobUploadPartKey("alpha", id, 2)] = []byte("efgh")
+	handler := &blobHTTPHandler{store: store, transfer: store, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 64, slots: make(chan struct{}, 1)}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+id+"/complete", strings.NewReader(`{}`)))
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mutation complete status=%d body=%s", w.Code, w.Body.String())
+	}
+	if base.objects[blobLogicalKey("alpha", hash)] != nil {
+		t.Fatal("mutated parts created a final blob")
 	}
 }
 

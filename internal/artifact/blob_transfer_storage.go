@@ -396,6 +396,7 @@ func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey,
 			_ = core.AbortMultipartUpload(ctx, s.bucket, destination, uploadID)
 			return false, err
 		}
+		part.PartNumber = number
 		parts = append(parts, part)
 	}
 	if _, err := core.CompleteMultipartUpload(ctx, s.bucket, destination, uploadID, parts, minio.PutObjectOptions{}); err != nil {
