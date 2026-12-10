@@ -309,6 +309,27 @@ func TestBlobProxyCompleteDetectsPartMutation(t *testing.T) {
 	}
 }
 
+func TestBlobCompleteKeepsUploadWhenExistingFinalIsCorrupt(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	body := []byte("abcd")
+	hash := blobTestHash(string(body))
+	id := "0123456789abcdef0123456789abcdef"
+	session := blobUploadSession{Version: 1, Workspace: "alpha", SHA256: hash, Size: 4, PartSize: 4, Parts: 1, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	raw, _ := json.Marshal(session)
+	objects.objects[blobUploadSessionKey("alpha", id)] = raw
+	objects.objects[blobUploadPartKey("alpha", id, 1)] = body
+	objects.objects[blobLogicalKey("alpha", hash)] = []byte("wxyz")
+	handler := &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 64, slots: make(chan struct{}, 1)}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+id+"/complete", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("corrupt final status=%d body=%s", w.Code, w.Body.String())
+	}
+	if objects.objects[blobUploadSessionKey("alpha", id)] == nil || objects.objects[blobUploadPartKey("alpha", id, 1)] == nil {
+		t.Fatal("corrupt final check deleted the repair source")
+	}
+}
+
 func TestBlobDirectCompleteFallsBackToExistingFinal(t *testing.T) {
 	objects := &blobMemoryStore{objects: map[string][]byte{}}
 	body := []byte("abcd")

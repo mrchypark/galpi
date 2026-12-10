@@ -534,6 +534,12 @@ func (h *blobHTTPHandler) uploadPart(w http.ResponseWriter, r *http.Request, wor
 }
 
 func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request, workspace, id string) {
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	case <-r.Context().Done():
+		return
+	}
 	session, err := h.loadUploadSession(r.Context(), workspace, id, false)
 	if err != nil {
 		blobTransferError(w, err)
@@ -601,7 +607,6 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 	}
 	if !verified {
 		if err := verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size); err != nil {
-			_ = h.deleteUploadSession(r.Context(), *session, id)
 			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
 			return
 		}
