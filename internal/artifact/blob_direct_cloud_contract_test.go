@@ -172,10 +172,11 @@ func assertBlobSignaturePolicy(t *testing.T, provider string, ctx context.Contex
 	if !changed {
 		t.Fatalf("signed URL has no recognizable signature parameter: %s", parsed.Redacted())
 	}
-	if provider != "AZURE" {
+	if provider != "AZURE" && os.Getenv("GALPI_TEST_STRICT_SIGNATURES") != "1" {
 		// Floci accepts arbitrary S3 SigV4 and GCS V4 signatures for presigned
 		// PUTs. The URL flow still runs here; signature rejection needs a real
-		// provider or an emulator that verifies signatures.
+		// provider or an emulator that verifies signatures. Set
+		// GALPI_TEST_STRICT_SIGNATURES=1 to require rejection.
 		return
 	}
 	parsed.RawQuery = query.Encode()

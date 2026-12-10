@@ -38,6 +38,7 @@ type blobHTTPHandler struct {
 	slots          chan struct{}
 	cache          *blobCache
 	reaperCancel   context.CancelFunc
+	reaperDone     chan struct{}
 }
 
 type blobStore interface {
@@ -87,7 +88,11 @@ func newBlobHTTPHandler(objects revisionObjects) (interface {
 	if transfer != nil && transferConfig.GCInterval > 0 {
 		ctx, cancel := context.WithCancel(context.Background())
 		h.reaperCancel = cancel
-		go h.reapUploads(ctx, transferConfig.GCInterval)
+		h.reaperDone = make(chan struct{})
+		go func() {
+			defer close(h.reaperDone)
+			h.reapUploads(ctx, transferConfig.GCInterval)
+		}()
 	}
 	return h, nil
 }
@@ -96,6 +101,9 @@ func newBlobHTTPHandler(objects revisionObjects) (interface {
 func (h *blobHTTPHandler) Close() error {
 	if h.reaperCancel != nil {
 		h.reaperCancel()
+		if h.reaperDone != nil {
+			<-h.reaperDone
+		}
 	}
 	if h.cache == nil {
 		return nil

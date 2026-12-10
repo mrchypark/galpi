@@ -176,6 +176,7 @@ func (s *gcsRevisionObjects) publishStagedObject(ctx context.Context, stagingKey
 		return false, err
 	}
 	if attrs.Size != size {
+		_ = s.deleteStagedObject(ctx, finalKey)
 		return false, errors.New("GCS published object size mismatch")
 	}
 	return true, nil
@@ -307,6 +308,9 @@ func (s *s3RevisionObjects) abortStaleMultipart(ctx context.Context, keyPrefix s
 		if !result.IsTruncated {
 			return nil
 		}
+		if result.NextKeyMarker == keyMarker && result.NextUploadIDMarker == uploadIDMarker {
+			return errors.New("S3 multipart listing did not advance")
+		}
 		keyMarker, uploadIDMarker = result.NextKeyMarker, result.NextUploadIDMarker
 	}
 }
@@ -367,6 +371,7 @@ func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey,
 			return false, err
 		}
 		if published.Size != size {
+			_ = s.deleteStagedObject(ctx, destination)
 			return false, errors.New("S3 published object size mismatch")
 		}
 		return true, nil
@@ -399,6 +404,7 @@ func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey,
 		return false, err
 	}
 	if published.Size != size {
+		_ = s.deleteStagedObject(ctx, destination)
 		return false, errors.New("S3 published object size mismatch")
 	}
 	return true, nil
@@ -574,8 +580,14 @@ func (s *azureRevisionObjects) publishStagedObject(ctx context.Context, stagingK
 	reader := &stagedObjectReader{ctx: ctx, store: azureBlobStore{s}, key: stagingKey, size: size}
 	defer reader.Close()
 	created, err := s.putFinalObject(ctx, finalKey, reader, size)
-	if err != nil || !created {
-		return created, err
+	if err != nil {
+		if publishedSize, _, statErr := s.statBlobVersion(ctx, blobWorkspaceFromLogicalKey(finalKey), blobHashFromLogicalKey(finalKey)); statErr == nil && publishedSize != size {
+			_ = s.deleteStagedObject(ctx, finalKey)
+		}
+		return false, err
+	}
+	if !created {
+		return false, nil
 	}
 	if err := verifyBlob(azureBlobStore{s}, ctx, blobWorkspaceFromLogicalKey(finalKey), blobHashFromLogicalKey(finalKey), size); err != nil {
 		_ = s.deleteStagedObject(ctx, finalKey)

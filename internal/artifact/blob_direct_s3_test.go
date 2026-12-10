@@ -61,6 +61,7 @@ func TestBlobDirectS3Contract(t *testing.T) {
 		if end > len(body) {
 			end = len(body)
 		}
+		assertBlobSignaturePolicy(t, "S3", ctx, part, body[start:end])
 		request, err := http.NewRequestWithContext(ctx, http.MethodPut, part.URL, bytes.NewReader(body[start:end]))
 		if err != nil {
 			t.Fatal(err)

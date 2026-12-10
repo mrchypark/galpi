@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -176,6 +177,20 @@ func TestBlobCompleteAcceptsLargePartLists(t *testing.T) {
 
 type eofBoundaryStore struct{ *blobMemoryStore }
 
+type failingBlobPresigner struct{}
+
+func (failingBlobPresigner) directMaxSize() int64 { return maxConfiguredBlobBytes }
+func (failingBlobPresigner) beginDirect(context.Context, blobUploadSession, time.Duration) (string, []blobUploadPart, error) {
+	return "", nil, errors.New("presign unavailable")
+}
+func (failingBlobPresigner) finishDirect(context.Context, blobUploadSession, []blobCompletedPart) error {
+	return errors.New("multipart upload unavailable")
+}
+func (failingBlobPresigner) abortDirect(context.Context, blobUploadSession) error { return nil }
+func (failingBlobPresigner) downloadURL(context.Context, string, string, time.Duration) (string, error) {
+	return "", errors.New("presign unavailable")
+}
+
 func (s eofBoundaryStore) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
 	r, err := s.blobMemoryStore.openStagedObject(ctx, key)
 	if err != nil {
@@ -229,6 +244,46 @@ func TestBlobExpiredUploadReaperRemovesSessionAndParts(t *testing.T) {
 	handler.reapExpiredUploads(context.Background())
 	if objects.objects[blobUploadSessionKey("alpha", id)] != nil || objects.objects[blobUploadPartKey("alpha", id, 1)] != nil {
 		t.Fatal("reaper left expired upload objects behind")
+	}
+}
+
+func TestBlobProxyCompleteFallsBackToExistingFinal(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	body := []byte("abcd")
+	hash := blobTestHash(string(body))
+	id := "0123456789abcdef0123456789abcdef"
+	objects.objects[blobLogicalKey("alpha", hash)] = body
+	session := blobUploadSession{Version: 1, Workspace: "alpha", SHA256: hash, Size: 4, PartSize: 4, Parts: 1, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	raw, _ := json.Marshal(session)
+	objects.objects[blobUploadSessionKey("alpha", id)] = raw
+	handler := &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 64, slots: make(chan struct{}, 1)}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+id+"/complete", strings.NewReader(`{}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("fallback complete status=%d body=%s", w.Code, w.Body.String())
+	}
+	if objects.objects[blobUploadSessionKey("alpha", id)] != nil {
+		t.Fatal("fallback complete left the session behind")
+	}
+}
+
+func TestBlobDirectCompleteFallsBackToExistingFinal(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	body := []byte("abcd")
+	hash := blobTestHash(string(body))
+	id := "0123456789abcdef0123456789abcdef"
+	objects.objects[blobLogicalKey("alpha", hash)] = body
+	session := blobUploadSession{Version: 1, Workspace: "alpha", SHA256: hash, Size: 4, PartSize: 4, Parts: 1, Direct: true, ProviderUploadID: "upload", StagingKey: blobUploadStagingKey("alpha", id), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	raw, _ := json.Marshal(session)
+	objects.objects[blobUploadSessionKey("alpha", id)] = raw
+	handler := &blobHTTPHandler{store: objects, transfer: objects, presign: failingBlobPresigner{}, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 64, slots: make(chan struct{}, 1)}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+id+"/complete", strings.NewReader(`{}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("direct fallback status=%d body=%s", w.Code, w.Body.String())
+	}
+	if objects.objects[blobUploadSessionKey("alpha", id)] != nil {
+		t.Fatal("direct fallback left the session behind")
 	}
 }
 

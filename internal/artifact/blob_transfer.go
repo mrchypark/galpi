@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
@@ -635,7 +636,16 @@ func (h *blobHTTPHandler) completeProxyUpload(ctx context.Context, session blobU
 		return false, errBlobDigestMismatch
 	}
 	reader = &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
-	return h.transfer.putFinalObject(ctx, blobLogicalKey(session.Workspace, session.SHA256), reader, session.Size)
+	digest = sha256.New()
+	created, err := h.transfer.putFinalObject(ctx, blobLogicalKey(session.Workspace, session.SHA256), &hashingReadSeeker{rs: reader, hash: digest}, session.Size)
+	if err != nil {
+		return false, err
+	}
+	if created && hex.EncodeToString(digest.Sum(nil)) != session.SHA256 {
+		_ = h.transfer.deleteStagedObject(ctx, blobLogicalKey(session.Workspace, session.SHA256))
+		return false, errBlobDigestMismatch
+	}
+	return created, nil
 }
 
 func (h *blobHTTPHandler) verifyStagedObject(ctx context.Context, key, hash string, size int64) error {
@@ -715,6 +725,27 @@ type stagedObjectReader struct {
 	size    int64
 	offset  int64
 	current io.ReadCloser
+}
+
+type hashingReadSeeker struct {
+	rs   io.ReadSeeker
+	hash hash.Hash
+}
+
+func (r *hashingReadSeeker) Read(p []byte) (int, error) {
+	n, err := r.rs.Read(p)
+	if n > 0 {
+		_, _ = r.hash.Write(p[:n])
+	}
+	return n, err
+}
+
+func (r *hashingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	position, err := r.rs.Seek(offset, whence)
+	if err == nil {
+		r.hash.Reset()
+	}
+	return position, err
 }
 
 func (r *stagedObjectReader) Read(p []byte) (int, error) {
