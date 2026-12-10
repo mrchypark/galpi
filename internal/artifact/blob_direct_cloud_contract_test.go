@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -34,7 +35,7 @@ func TestBlobDirectSignedCloudContract(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			bucket := "artifact-direct-" + time.Now().Format("150405.000000000")
+			bucket := fmt.Sprintf("artifact-direct-%d", time.Now().UnixNano())
 			fields := artifactRecoveryCloudConfig(t, ctx, provider, endpoints[provider], bucket)
 			raw, err := json.Marshal(fields)
 			if err != nil {
@@ -87,6 +88,7 @@ func TestBlobDirectSignedCloudContract(t *testing.T) {
 				if net.ParseIP(parsed.Hostname()) == nil || !net.ParseIP(parsed.Hostname()).IsLoopback() {
 					t.Fatalf("%s signed URL host is not loopback: %s", provider, parsed.Host)
 				}
+				assertSignedURLShape(t, provider, parsed, part.Headers)
 				start := (part.Number - 1) * int(upload.PartSize)
 				end := start + int(upload.PartSize)
 				if end > len(body) {
@@ -116,6 +118,30 @@ func TestBlobDirectSignedCloudContract(t *testing.T) {
 			h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+upload.UploadID+"/complete", bytes.NewReader(completeBody)))
 			if w.Code != http.StatusCreated {
 				t.Fatalf("direct complete status=%d body=%s", w.Code, w.Body.String())
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash+"/download-url", nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("download-url status=%d body=%s", w.Code, w.Body.String())
+			}
+			var download struct {
+				URL string `json:"url"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &download); err != nil {
+				t.Fatal(err)
+			}
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, download.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			downloaded, err := io.ReadAll(response.Body)
+			_ = response.Body.Close()
+			if err != nil || response.StatusCode != http.StatusOK || !bytes.Equal(downloaded, body) {
+				t.Fatalf("direct download status=%d error=%v bytes=%d", response.StatusCode, err, len(downloaded))
 			}
 			w = httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash, nil)
@@ -168,5 +194,24 @@ func assertBlobSignaturePolicy(t *testing.T, provider string, ctx context.Contex
 	_ = response.Body.Close()
 	if response.StatusCode < 400 {
 		t.Fatalf("emulator accepted a tampered signature with status %d", response.StatusCode)
+	}
+}
+
+func assertSignedURLShape(t *testing.T, provider string, parsed *url.URL, headers map[string]string) {
+	t.Helper()
+	query := parsed.Query()
+	switch provider {
+	case "S3":
+		if query.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || len(query.Get("X-Amz-Signature")) != 64 || query.Get("partNumber") == "" || query.Get("uploadId") == "" {
+			t.Fatalf("invalid S3 presigned part URL: %s", parsed.Redacted())
+		}
+	case "GCS":
+		if query.Get("X-Goog-Algorithm") != "GOOG4-RSA-SHA256" || query.Get("X-Goog-Signature") == "" || query.Get("ifGenerationMatch") != "0" || headers["Content-Type"] != "application/octet-stream" {
+			t.Fatalf("invalid GCS signed URL: %s", parsed.Redacted())
+		}
+	case "AZURE":
+		if query.Get("sig") == "" || query.Get("sv") == "" || headers["x-ms-blob-type"] != "BlockBlob" {
+			t.Fatalf("invalid Azure SAS URL: %s", parsed.Redacted())
+		}
 	}
 }

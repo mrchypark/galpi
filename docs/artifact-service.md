@@ -61,7 +61,10 @@ For blobs above the gateway request limit, use the upload session API:
   Direct S3 multipart uploads require every part number and ETag. GCS and
   Azure use a single signed `PUT`. Complete verifies the declared SHA-256 and
   size, writes the receipt, and returns `201 Created`, or `200 OK` when the
-  immutable blob already exists.
+  immutable blob already exists. Complete request JSON is limited to 2 MiB so
+  S3 multipart uploads can report many part ETags. Completion reads the staged
+  object to verify its SHA-256, so multi-terabyte completion takes time and
+  needs a client timeout sized for a full read.
 - `DELETE /api/v1/blobs/workspaces/{workspace}/uploads/{upload_id}` aborts the
   session and removes proxy parts or the storage multipart upload.
 - `GET /api/v1/blobs/workspaces/{workspace}/{sha256}/download-url` returns
@@ -76,7 +79,13 @@ Signing with the internal host causes `SignatureDoesNotMatch` at the browser.
 GCS and Azure use a single signed upload URL up to 5 GB; larger objects use the
 gateway part fallback. GCS signing requires credentials with a private key or a
 signing function. Azure direct URLs require an account key. Without those
-credentials, `auto` mode uses gateway part uploads.
+credentials, `auto` mode uses gateway part uploads. GCS signed uploads include
+`ifGenerationMatch=0` so a signed PUT cannot replace an existing blob.
+
+Direct S3 sessions use at most 1,024 parts. The proxy fallback uses parts of at
+most 256 MiB and at most 10,000 parts, so its maximum object size is about
+2.44 TiB. Objects above that need an available direct S3 path or a larger part
+contract.
 
 Google Drive body storage uses the gateway part fallback and accepts blobs up
 to 1 GiB. Files above that limit need an S3, GCS, or Azure body store.
@@ -90,10 +99,12 @@ completion can send part ETags back to Galpi.
 to `24h` (default `15m`). `ARTIFACT_BLOB_DOWNLOAD_URL_TTL` sets the download URL
 lifetime from `1m` to `1h` (default `5m`). `ARTIFACT_BLOB_PART_SIZE` sets the
 default part size from 1 MiB to 5 GiB. `ARTIFACT_BLOB_DIRECT_TRANSFER=false`
-disables signed URLs and forces gateway parts. Upload sessions and proxy parts
-are stored under the artifact prefix so any replica can continue them. Aborted
-sessions remove their parts. An abandoned session expires after its TTL and can
-be removed with the same abort endpoint until then.
+disables signed URLs and forces gateway parts. `ARTIFACT_BLOB_UPLOAD_GC_INTERVAL`
+sets the expired upload sweep interval from `1m` to `24h` (default `1h`). Upload
+sessions and proxy parts are stored under the artifact prefix so any replica
+can continue them. Aborted sessions remove their parts. An abandoned session
+expires after its TTL. The upload sweep waits a 24-hour grace period, then
+removes its session, proxy parts, staging object, and S3 multipart upload.
 
 Set `ARTIFACT_REVISION_MAX_BYTES` and `ARTIFACT_BLOB_MAX_BYTES` to configure
 the maximum binary revision and uploaded blob sizes in bytes. Defaults are
@@ -150,6 +161,10 @@ after upload-time verification and do not need a full local copy. The Helm
 chart defaults to 2 GiB and exposes `artifact.tempStorageSize`; increase it when
 needed. Uploads have a 30-minute read deadline per request. Use ranged reads or
 a download URL when the gateway response limit is below the object size.
+Large reads pin the provider ETag or generation recorded at commit time when the
+provider exposes one. The service does not rehash the full object for every
+range request. Enable bucket versioning or provider integrity features when
+storage-level corruption must also be detected.
 
 Set `ARTIFACT_BLOB_CACHE_BYTES` to a byte capacity from 0 to 64 GiB to enable
 a process-local verified blob cache. The default is 0 (disabled). Each miss

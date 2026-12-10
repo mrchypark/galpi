@@ -22,14 +22,20 @@ artifact service a distinct `artifact.objectPrefix`. For an object-store endpoin
 artifact container uses this trust bundle. In local mode the Rhiza directory
 is an `emptyDir`, so object storage must contain all durable Rhiza state.
 
-`artifact.tempStorageSize` defaults to `2Gi`. Blob transfers use temporary
-disk space, including for integrity verification. Size this volume for the
-configured maximum transfer size and available node storage.
+`artifact.tempStorageSize` defaults to `2Gi`. Verified blob transfers up to
+1 GiB use temporary disk space, including for integrity verification. Larger
+blobs stream ranges from object storage. Size this volume for the verified
+transfer size and available node storage.
 `artifact.revisionMaxBytes` and `artifact.blobMaxBytes` set the respective
 body limits in bytes. They default to 3145728 (3 MiB) and 268435456
 (256 MiB). Revision bodies accept values from 1 through 1073741824 (1 GiB).
 Blob bodies accept values from 1 through 5497558138880 (5 TiB); a single
 request remains limited to 1 GiB and larger blobs use upload sessions.
+`artifact.blobS3PublicEndpoint` sets the browser-reachable S3 origin used for
+signed URLs. `artifact.blobUploadTTL`, `artifact.blobDownloadURLTTL`,
+`artifact.blobUploadGCInterval`, `artifact.blobPartSize`, and
+`artifact.blobDirectTransfer` control the transfer session defaults and expired
+upload sweep.
 
 ## Optional Google Drive bodies
 

@@ -19,6 +19,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/minio/minio-go/v7"
+	"google.golang.org/api/iterator"
 )
 
 func stagedObjectName(prefix, key string) (string, error) {
@@ -40,6 +41,34 @@ func stagedObjectName(prefix, key string) (string, error) {
 	}
 	return prefix + "/" + key, nil
 }
+
+func stagedObjectPrefix(prefix, keyPrefix string) (string, error) {
+	if keyPrefix == "" || strings.HasPrefix(keyPrefix, "/") || strings.Contains(keyPrefix, "//") {
+		return "", errors.New("invalid staged object prefix")
+	}
+	for _, segment := range strings.Split(strings.TrimSuffix(keyPrefix, "/"), "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", errors.New("invalid staged object prefix")
+		}
+	}
+	name := keyPrefix
+	if prefix != "" {
+		name = prefix + "/" + keyPrefix
+	}
+	return name, nil
+}
+
+func stripStagedPrefix(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	return strings.TrimPrefix(name, prefix+"/")
+}
+
+func (s *gcsRevisionObjects) maxTransferSize() int64   { return maxConfiguredBlobBytes }
+func (s *s3RevisionObjects) maxTransferSize() int64    { return maxConfiguredBlobBytes }
+func (s *azureRevisionObjects) maxTransferSize() int64 { return maxConfiguredBlobBytes }
+func (s driveBlobStore) maxTransferSize() int64        { return maxConfiguredBodyBytes }
 
 func (s *gcsRevisionObjects) putStagedObject(ctx context.Context, key string, body io.ReadSeeker, size int64) error {
 	name, err := stagedObjectName(s.prefix, key)
@@ -82,6 +111,26 @@ func (s *gcsRevisionObjects) deleteStagedObject(ctx context.Context, key string)
 	return err
 }
 
+func (s *gcsRevisionObjects) listStagedObjects(ctx context.Context, keyPrefix string) ([]string, error) {
+	prefix, err := stagedObjectPrefix(s.prefix, keyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	it := s.client.Bucket(s.bucket).Objects(ctx, &storage.Query{Prefix: prefix})
+	var keys []string
+	for {
+		obj, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, stripStagedPrefix(s.prefix, obj.Name))
+	}
+	return keys, nil
+}
+
 func (s *gcsRevisionObjects) putFinalObject(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
 	name, err := stagedObjectName(s.prefix, key)
 	if err != nil {
@@ -109,27 +158,71 @@ func (s *gcsRevisionObjects) putFinalObject(ctx context.Context, key string, bod
 	return true, nil
 }
 
+func (s *gcsRevisionObjects) publishStagedObject(ctx context.Context, stagingKey, finalKey string, size int64) (bool, error) {
+	source, err := stagedObjectName(s.prefix, stagingKey)
+	if err != nil {
+		return false, err
+	}
+	destination, err := stagedObjectName(s.prefix, finalKey)
+	if err != nil {
+		return false, err
+	}
+	dst := s.client.Bucket(s.bucket).Object(destination).If(storage.Conditions{DoesNotExist: true})
+	attrs, err := dst.CopierFrom(s.client.Bucket(s.bucket).Object(source)).Run(ctx)
+	if gcsPreconditionFailed(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if attrs.Size != size {
+		return false, errors.New("GCS published object size mismatch")
+	}
+	return true, nil
+}
+
 func (s *gcsRevisionObjects) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
+	size, _, err := s.statBlobVersion(ctx, workspace, hash)
+	return size, err
+}
+
+func (s *gcsRevisionObjects) statBlobVersion(ctx context.Context, workspace, hash string) (int64, string, error) {
 	name, err := stagedObjectName(s.prefix, blobLogicalKey(workspace, hash))
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	attrs, err := s.client.Bucket(s.bucket).Object(name).Attrs(ctx)
 	if errors.Is(err, storage.ErrObjectNotExist) {
-		return 0, errBlobNotFound
+		return 0, "", errBlobNotFound
 	}
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	return attrs.Size, nil
+	version := ""
+	if attrs.Generation > 0 {
+		version = strconv.FormatInt(attrs.Generation, 10)
+	}
+	return attrs.Size, version, nil
 }
 
 func (s *gcsRevisionObjects) openBlobRange(ctx context.Context, workspace, hash string, offset, length int64) (io.ReadCloser, error) {
+	return s.openBlobRangeVersioned(ctx, workspace, hash, offset, length, "")
+}
+
+func (s *gcsRevisionObjects) openBlobRangeVersioned(ctx context.Context, workspace, hash string, offset, length int64, version string) (io.ReadCloser, error) {
 	name, err := stagedObjectName(s.prefix, blobLogicalKey(workspace, hash))
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.client.Bucket(s.bucket).Object(name).NewRangeReader(ctx, offset, length)
+	object := s.client.Bucket(s.bucket).Object(name)
+	if version != "" {
+		generation, err := strconv.ParseInt(version, 10, 64)
+		if err != nil {
+			return nil, errors.New("invalid GCS object generation")
+		}
+		object = object.If(storage.Conditions{GenerationMatch: generation})
+	}
+	r, err := object.NewRangeReader(ctx, offset, length)
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return nil, errBlobNotFound
 	}
@@ -179,6 +272,45 @@ func (s *s3RevisionObjects) deleteStagedObject(ctx context.Context, key string) 
 	return err
 }
 
+func (s *s3RevisionObjects) listStagedObjects(ctx context.Context, keyPrefix string) ([]string, error) {
+	prefix, err := stagedObjectPrefix(s.prefix, keyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if obj.Err != nil {
+			return nil, obj.Err
+		}
+		keys = append(keys, stripStagedPrefix(s.prefix, obj.Key))
+	}
+	return keys, nil
+}
+
+func (s *s3RevisionObjects) abortStaleMultipart(ctx context.Context, keyPrefix string, before time.Time) error {
+	prefix, err := stagedObjectPrefix(s.prefix, keyPrefix)
+	if err != nil {
+		return err
+	}
+	core := minio.Core{Client: s.client}
+	keyMarker, uploadIDMarker := "", ""
+	for {
+		result, err := core.ListMultipartUploads(ctx, s.bucket, prefix, keyMarker, uploadIDMarker, "", 1000)
+		if err != nil {
+			return err
+		}
+		for _, upload := range result.Uploads {
+			if upload.Initiated.Before(before) {
+				_ = core.AbortMultipartUpload(ctx, s.bucket, upload.Key, upload.UploadID)
+			}
+		}
+		if !result.IsTruncated {
+			return nil
+		}
+		keyMarker, uploadIDMarker = result.NextKeyMarker, result.NextUploadIDMarker
+	}
+}
+
 func (s *s3RevisionObjects) putFinalObject(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
 	name, err := stagedObjectName(s.prefix, key)
 	if err != nil {
@@ -204,27 +336,110 @@ func (s *s3RevisionObjects) putFinalObject(ctx context.Context, key string, body
 	return err == nil, err
 }
 
+func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey, finalKey string, size int64) (bool, error) {
+	source, err := stagedObjectName(s.prefix, stagingKey)
+	if err != nil {
+		return false, err
+	}
+	destination, err := stagedObjectName(s.prefix, finalKey)
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.client.StatObject(ctx, s.bucket, destination, minio.StatObjectOptions{}); err == nil {
+		return false, nil
+	} else if minio.ToErrorResponse(err).StatusCode != http.StatusNotFound {
+		return false, err
+	}
+	info, err := s.client.StatObject(ctx, s.bucket, source, minio.StatObjectOptions{})
+	if err != nil {
+		return false, err
+	}
+	if info.Size != size {
+		return false, errors.New("blob staging size mismatch")
+	}
+	if size <= 5_000_000_000 {
+		_, err = s.client.CopyObject(ctx, minio.CopyDestOptions{Bucket: s.bucket, Object: destination, ContentType: "application/octet-stream"}, minio.CopySrcOptions{Bucket: s.bucket, Object: source})
+		if err != nil {
+			return false, err
+		}
+		published, err := s.client.StatObject(ctx, s.bucket, destination, minio.StatObjectOptions{})
+		if err != nil {
+			return false, err
+		}
+		if published.Size != size {
+			return false, errors.New("S3 published object size mismatch")
+		}
+		return true, nil
+	}
+	core := minio.Core{Client: s.client}
+	uploadID, err := core.NewMultipartUpload(ctx, s.bucket, destination, minio.PutObjectOptions{ContentType: "application/octet-stream"})
+	if err != nil {
+		return false, err
+	}
+	const copyPartSize int64 = 5_000_000_000
+	parts := make([]minio.CompletePart, 0, (size+copyPartSize-1)/copyPartSize)
+	for offset, number := int64(0), 1; offset < size; offset, number = offset+copyPartSize, number+1 {
+		length := copyPartSize
+		if remaining := size - offset; remaining < length {
+			length = remaining
+		}
+		part, err := core.CopyObjectPart(ctx, s.bucket, source, s.bucket, destination, uploadID, number, offset, length, nil)
+		if err != nil {
+			_ = core.AbortMultipartUpload(ctx, s.bucket, destination, uploadID)
+			return false, err
+		}
+		parts = append(parts, part)
+	}
+	if _, err := core.CompleteMultipartUpload(ctx, s.bucket, destination, uploadID, parts, minio.PutObjectOptions{}); err != nil {
+		_ = core.AbortMultipartUpload(ctx, s.bucket, destination, uploadID)
+		return false, err
+	}
+	published, err := s.client.StatObject(ctx, s.bucket, destination, minio.StatObjectOptions{})
+	if err != nil {
+		return false, err
+	}
+	if published.Size != size {
+		return false, errors.New("S3 published object size mismatch")
+	}
+	return true, nil
+}
+
 func (s *s3RevisionObjects) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
+	size, _, err := s.statBlobVersion(ctx, workspace, hash)
+	return size, err
+}
+
+func (s *s3RevisionObjects) statBlobVersion(ctx context.Context, workspace, hash string) (int64, string, error) {
 	name, err := stagedObjectName(s.prefix, blobLogicalKey(workspace, hash))
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	info, err := s.client.StatObject(ctx, s.bucket, name, minio.StatObjectOptions{})
 	if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
-		return 0, errBlobNotFound
+		return 0, "", errBlobNotFound
 	}
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	return info.Size, nil
+	return info.Size, strings.Trim(info.ETag, `"`), nil
 }
 
 func (s *s3RevisionObjects) openBlobRange(ctx context.Context, workspace, hash string, offset, length int64) (io.ReadCloser, error) {
+	return s.openBlobRangeVersioned(ctx, workspace, hash, offset, length, "")
+}
+
+func (s *s3RevisionObjects) openBlobRangeVersioned(ctx context.Context, workspace, hash string, offset, length int64, version string) (io.ReadCloser, error) {
 	name, err := stagedObjectName(s.prefix, blobLogicalKey(workspace, hash))
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.client.GetObject(ctx, s.bucket, name, minio.GetObjectOptions{})
+	opts := minio.GetObjectOptions{}
+	if version != "" {
+		if err := opts.SetMatchETag(version); err != nil {
+			return nil, err
+		}
+	}
+	r, err := s.client.GetObject(ctx, s.bucket, name, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +514,27 @@ func (s *azureRevisionObjects) deleteStagedObject(ctx context.Context, key strin
 	return err
 }
 
+func (s *azureRevisionObjects) listStagedObjects(ctx context.Context, keyPrefix string) ([]string, error) {
+	prefix, err := stagedObjectPrefix(s.prefix, keyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	pager := s.client.ServiceClient().NewContainerClient(s.bucket).NewListBlobsFlatPager(&azblob.ListBlobsFlatOptions{Prefix: &prefix})
+	var keys []string
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range page.Segment.BlobItems {
+			if item.Name != nil {
+				keys = append(keys, stripStagedPrefix(s.prefix, *item.Name))
+			}
+		}
+	}
+	return keys, nil
+}
+
 func (s *azureRevisionObjects) putFinalObject(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
 	if _, err := s.statBlob(ctx, blobWorkspaceFromLogicalKey(key), blobHashFromLogicalKey(key)); err == nil {
 		return false, nil
@@ -316,35 +552,81 @@ func (s *azureRevisionObjects) putFinalObject(ctx context.Context, key string, b
 	if needed := (size + 49999) / 50000; needed > blockSize {
 		blockSize = (needed + (1 << 20) - 1) &^ ((1 << 20) - 1)
 	}
-	_, err = s.client.UploadStream(ctx, s.bucket, name, body, &azblob.UploadStreamOptions{BlockSize: blockSize, Concurrency: 4})
-	return err == nil, err
+	any := azcore.ETagAny
+	_, err = s.client.UploadStream(ctx, s.bucket, name, body, &azblob.UploadStreamOptions{BlockSize: blockSize, Concurrency: 4, AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &any}}})
+	if azurePreconditionFailed(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	publishedSize, _, err := s.statBlobVersion(ctx, blobWorkspaceFromLogicalKey(key), blobHashFromLogicalKey(key))
+	if err != nil {
+		return false, err
+	}
+	if publishedSize != size {
+		return false, errors.New("Azure published object size mismatch")
+	}
+	return true, nil
+}
+
+func (s *azureRevisionObjects) publishStagedObject(ctx context.Context, stagingKey, finalKey string, size int64) (bool, error) {
+	reader := &stagedObjectReader{ctx: ctx, store: azureBlobStore{s}, key: stagingKey, size: size}
+	defer reader.Close()
+	created, err := s.putFinalObject(ctx, finalKey, reader, size)
+	if err != nil || !created {
+		return created, err
+	}
+	if err := verifyBlob(azureBlobStore{s}, ctx, blobWorkspaceFromLogicalKey(finalKey), blobHashFromLogicalKey(finalKey), size); err != nil {
+		_ = s.deleteStagedObject(ctx, finalKey)
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *azureRevisionObjects) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
+	size, _, err := s.statBlobVersion(ctx, workspace, hash)
+	return size, err
+}
+
+func (s *azureRevisionObjects) statBlobVersion(ctx context.Context, workspace, hash string) (int64, string, error) {
 	name, err := stagedObjectName(s.prefix, blobLogicalKey(workspace, hash))
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	props, err := s.client.ServiceClient().NewContainerClient(s.bucket).NewBlobClient(name).GetProperties(ctx, nil)
 	var responseErr *azcore.ResponseError
 	if errors.As(err, &responseErr) && responseErr.ErrorCode == "BlobNotFound" {
-		return 0, errBlobNotFound
+		return 0, "", errBlobNotFound
 	}
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if props.ContentLength == nil {
-		return 0, errors.New("blob response has no length")
+		return 0, "", errors.New("blob response has no length")
 	}
-	return *props.ContentLength, nil
+	version := ""
+	if props.ETag != nil {
+		version = string(*props.ETag)
+	}
+	return *props.ContentLength, version, nil
 }
 
 func (s *azureRevisionObjects) openBlobRange(ctx context.Context, workspace, hash string, offset, length int64) (io.ReadCloser, error) {
+	return s.openBlobRangeVersioned(ctx, workspace, hash, offset, length, "")
+}
+
+func (s *azureRevisionObjects) openBlobRangeVersioned(ctx context.Context, workspace, hash string, offset, length int64, version string) (io.ReadCloser, error) {
 	name, err := stagedObjectName(s.prefix, blobLogicalKey(workspace, hash))
 	if err != nil {
 		return nil, err
 	}
-	response, err := s.client.DownloadStream(ctx, s.bucket, name, &azblob.DownloadStreamOptions{Range: blob.HTTPRange{Offset: offset, Count: length}})
+	options := &azblob.DownloadStreamOptions{Range: blob.HTTPRange{Offset: offset, Count: length}}
+	if version != "" {
+		etag := azcore.ETag(version)
+		options.AccessConditions = &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: &etag}}
+	}
+	response, err := s.client.DownloadStream(ctx, s.bucket, name, options)
 	var responseErr *azcore.ResponseError
 	if errors.As(err, &responseErr) && responseErr.ErrorCode == "BlobNotFound" {
 		return nil, errBlobNotFound
@@ -398,6 +680,14 @@ func (s driveBlobStore) deleteStagedObject(ctx context.Context, key string) erro
 	return store.deleteStagedObject(ctx, key)
 }
 
+func (s driveBlobStore) listStagedObjects(ctx context.Context, prefix string) ([]string, error) {
+	store, ok := s.objects.revisionObjects.(blobTransferStore)
+	if !ok {
+		return nil, errors.New("Drive staging requires an object store with transfer support")
+	}
+	return store.listStagedObjects(ctx, prefix)
+}
+
 func (s driveBlobStore) putFinalObject(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
 	if size > maxConfiguredBodyBytes {
 		return false, errors.New("Drive blob transfers are limited to 1 GiB")
@@ -410,18 +700,31 @@ func (s driveBlobStore) putFinalObject(ctx context.Context, key string, body io.
 	return s.objects.putBody(ctx, key, true, body, size)
 }
 
+func (s driveBlobStore) publishStagedObject(context.Context, string, string, int64) (bool, error) {
+	return false, errors.New("Drive does not support direct staging")
+}
+
 func (s driveBlobStore) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
+	size, _, err := s.statBlobVersion(ctx, workspace, hash)
+	return size, err
+}
+
+func (s driveBlobStore) statBlobVersion(ctx context.Context, workspace, hash string) (int64, string, error) {
 	m, err := s.objects.loadMapping(ctx, blobLogicalKey(workspace, hash), true)
 	if errors.Is(err, errRevisionObjectNotFound) {
-		return 0, errBlobNotFound
+		return 0, "", errBlobNotFound
 	}
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	return m.Size, nil
+	return m.Size, "", nil
 }
 
 func (s driveBlobStore) openBlobRange(ctx context.Context, workspace, hash string, offset, length int64) (io.ReadCloser, error) {
+	return s.openBlobRangeVersioned(ctx, workspace, hash, offset, length, "")
+}
+
+func (s driveBlobStore) openBlobRangeVersioned(ctx context.Context, workspace, hash string, offset, length int64, _ string) (io.ReadCloser, error) {
 	r, err := s.objects.openBody(ctx, blobLogicalKey(workspace, hash), true)
 	if errors.Is(err, errRevisionObjectNotFound) {
 		return nil, errBlobNotFound
@@ -487,7 +790,7 @@ func newS3BlobPresigner(store s3BlobStore, _ blobTransferConfig) (blobPresigner,
 func (p *s3BlobPresigner) directMaxSize() int64 { return maxConfiguredBlobBytes }
 
 func (p *s3BlobPresigner) beginDirect(ctx context.Context, session blobUploadSession, ttl time.Duration) (string, []blobUploadPart, error) {
-	name, err := blobObjectKey(p.store.prefix, session.Workspace, session.SHA256)
+	name, err := stagedObjectName(p.store.prefix, session.StagingKey)
 	if err != nil {
 		return "", nil, err
 	}
@@ -531,7 +834,7 @@ func (p *s3BlobPresigner) finishDirect(ctx context.Context, session blobUploadSe
 		}
 		completed = append(completed, minio.CompletePart{PartNumber: part.Number, ETag: strings.Trim(part.ETag, `"`)})
 	}
-	name, err := blobObjectKey(p.store.prefix, session.Workspace, session.SHA256)
+	name, err := stagedObjectName(p.store.prefix, session.StagingKey)
 	if err != nil {
 		return err
 	}
@@ -543,7 +846,7 @@ func (p *s3BlobPresigner) abortDirect(ctx context.Context, session blobUploadSes
 	if session.ProviderUploadID == "" {
 		return nil
 	}
-	name, err := blobObjectKey(p.store.prefix, session.Workspace, session.SHA256)
+	name, err := stagedObjectName(p.store.prefix, session.StagingKey)
 	if err != nil {
 		return err
 	}
@@ -572,7 +875,7 @@ type gcsBlobPresigner struct{ store gcsBlobStore }
 func (p *gcsBlobPresigner) directMaxSize() int64 { return blobDirectSingleUploadMax }
 
 func (p *gcsBlobPresigner) beginDirect(ctx context.Context, session blobUploadSession, ttl time.Duration) (string, []blobUploadPart, error) {
-	name, err := blobObjectKey(p.store.prefix, session.Workspace, session.SHA256)
+	name, err := stagedObjectName(p.store.prefix, session.StagingKey)
 	if err != nil {
 		return "", nil, err
 	}
@@ -602,6 +905,9 @@ func (p *gcsBlobPresigner) signedURL(name, method string, ttl time.Duration, con
 	if contentType != "" {
 		opts.ContentType = contentType
 	}
+	if method == http.MethodPut {
+		opts.QueryParameters = url.Values{"ifGenerationMatch": {"0"}}
+	}
 	if p.store.signingEmail != "" && len(p.store.signingKey) > 0 {
 		opts.GoogleAccessID, opts.PrivateKey = p.store.signingEmail, p.store.signingKey
 	}
@@ -613,7 +919,7 @@ type azureBlobPresigner struct{ store azureBlobStore }
 func (p *azureBlobPresigner) directMaxSize() int64 { return blobDirectSingleUploadMax }
 
 func (p *azureBlobPresigner) beginDirect(ctx context.Context, session blobUploadSession, ttl time.Duration) (string, []blobUploadPart, error) {
-	name, err := blobObjectKey(p.store.prefix, session.Workspace, session.SHA256)
+	name, err := stagedObjectName(p.store.prefix, session.StagingKey)
 	if err != nil {
 		return "", nil, err
 	}
@@ -622,7 +928,7 @@ func (p *azureBlobPresigner) beginDirect(ctx context.Context, session blobUpload
 	if err != nil {
 		return "", nil, err
 	}
-	return "", []blobUploadPart{{Number: 1, URL: value, Headers: map[string]string{"x-ms-blob-type": "BlockBlob"}}}, nil
+	return "", []blobUploadPart{{Number: 1, URL: value, Headers: map[string]string{"x-ms-blob-type": "BlockBlob", "x-ms-version": "2021-12-02", "If-None-Match": "*"}}}, nil
 }
 
 func (p *azureBlobPresigner) finishDirect(context.Context, blobUploadSession, []blobCompletedPart) error {

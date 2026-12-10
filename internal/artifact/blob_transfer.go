@@ -15,18 +15,22 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	blobUploadVersion      = 1
 	blobMaxParts           = 10000
+	blobMaxDirectParts     = 1024
 	blobProxyPartLimit     = 256 << 20
 	blobRequestJSONLimit   = 4 << 10
+	blobCompleteJSONLimit  = 2 << 20
 	blobSingleRequestLimit = maxConfiguredBodyBytes
 
 	defaultBlobUploadTTL   = 15 * time.Minute
 	defaultBlobDownloadTTL = 5 * time.Minute
+	blobUploadReapGrace    = 24 * time.Hour
 	minBlobURLTTL          = time.Minute
 	maxBlobUploadTTL       = 24 * time.Hour
 	maxBlobDownloadTTL     = time.Hour
@@ -48,13 +52,14 @@ var (
 type blobTransferConfig struct {
 	UploadTTL   time.Duration
 	DownloadTTL time.Duration
+	GCInterval  time.Duration
 	PartSize    int64
 	MinPartSize int64
 	Direct      bool
 }
 
 func blobTransferConfigFromEnv() (blobTransferConfig, error) {
-	cfg := blobTransferConfig{UploadTTL: defaultBlobUploadTTL, DownloadTTL: defaultBlobDownloadTTL, Direct: true}
+	cfg := blobTransferConfig{UploadTTL: defaultBlobUploadTTL, DownloadTTL: defaultBlobDownloadTTL, GCInterval: time.Hour, Direct: true}
 	if value, ok := os.LookupEnv("ARTIFACT_BLOB_UPLOAD_TTL"); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
 		if err != nil || parsed < minBlobURLTTL || parsed > maxBlobUploadTTL {
@@ -85,6 +90,13 @@ func blobTransferConfigFromEnv() (blobTransferConfig, error) {
 		default:
 			return blobTransferConfig{}, errors.New("ARTIFACT_BLOB_DIRECT_TRANSFER must be true or false")
 		}
+	}
+	if value, ok := os.LookupEnv("ARTIFACT_BLOB_UPLOAD_GC_INTERVAL"); ok {
+		parsed, err := time.ParseDuration(strings.TrimSpace(value))
+		if err != nil || parsed < time.Minute || parsed > 24*time.Hour {
+			return blobTransferConfig{}, errors.New("ARTIFACT_BLOB_UPLOAD_GC_INTERVAL must be a duration from 1m to 24h")
+		}
+		cfg.GCInterval = parsed
 	}
 	if _, err := blobS3PublicEndpoint(); err != nil {
 		return blobTransferConfig{}, err
@@ -124,12 +136,21 @@ func parseBlobPublicEndpoint(value string) (blobPublicEndpoint, error) {
 // large transfers need. Sessions and proxy parts live beside the final blobs so
 // every replica can continue a transfer.
 type blobTransferStore interface {
+	maxTransferSize() int64
 	putStagedObject(context.Context, string, io.ReadSeeker, int64) error
 	openStagedObject(context.Context, string) (io.ReadCloser, error)
 	deleteStagedObject(context.Context, string) error
+	listStagedObjects(context.Context, string) ([]string, error)
+	publishStagedObject(context.Context, string, string, int64) (bool, error)
 	putFinalObject(context.Context, string, io.ReadSeeker, int64) (bool, error)
 	statBlob(context.Context, string, string) (int64, error)
+	statBlobVersion(context.Context, string, string) (int64, string, error)
 	openBlobRange(context.Context, string, string, int64, int64) (io.ReadCloser, error)
+	openBlobRangeVersioned(context.Context, string, string, int64, int64, string) (io.ReadCloser, error)
+}
+
+type blobMultipartReaper interface {
+	abortStaleMultipart(context.Context, string, time.Time) error
 }
 
 type blobUploadSession struct {
@@ -141,6 +162,7 @@ type blobUploadSession struct {
 	Parts            int       `json:"parts"`
 	Direct           bool      `json:"direct,omitempty"`
 	ProviderUploadID string    `json:"provider_upload_id,omitempty"`
+	StagingKey       string    `json:"staging_key,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	ExpiresAt        time.Time `json:"expires_at"`
 }
@@ -184,6 +206,13 @@ type blobReceipt struct {
 	Size   int64  `json:"size"`
 }
 
+type blobCommit struct {
+	Version       int    `json:"version"`
+	SHA256        string `json:"sha256"`
+	Size          int64  `json:"size"`
+	ObjectVersion string `json:"object_version"`
+}
+
 type blobPresigner interface {
 	directMaxSize() int64
 	beginDirect(context.Context, blobUploadSession, time.Duration) (string, []blobUploadPart, error)
@@ -198,6 +227,14 @@ func blobUploadSessionKey(workspace, id string) string {
 
 func blobUploadPartKey(workspace, id string, number int) string {
 	return "blobs/uploads/" + workspace + "/" + id + "/parts/" + fmt.Sprintf("%05d", number)
+}
+
+func blobUploadStagingKey(workspace, id string) string {
+	return "blobs/staging/" + workspace + "/" + id
+}
+
+func blobCommitKey(workspace, hash string) string {
+	return "blobs/commits/" + workspace + "/" + hash
 }
 
 func validBlobUploadID(value string) bool {
@@ -220,7 +257,7 @@ func newBlobUploadID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func chooseBlobPartSize(size, requested, maxPart, minPart int64) (int64, int, error) {
+func chooseBlobPartSize(size, requested, maxPart, minPart int64, maxParts int) (int64, int, error) {
 	if size < 1 {
 		return 0, 0, errors.New("blob size must be positive")
 	}
@@ -235,11 +272,11 @@ func chooseBlobPartSize(size, requested, maxPart, minPart int64) (int64, int, er
 	}
 	for {
 		parts := (size + requested - 1) / requested
-		if parts <= blobMaxParts {
+		if parts <= int64(maxParts) {
 			return requested, int(parts), nil
 		}
 		if requested >= maxPart {
-			return 0, 0, errors.New("blob needs more than 10000 parts")
+			return 0, 0, fmt.Errorf("blob needs more than %d parts", maxParts)
 		}
 		requested *= 2
 		if requested > maxPart {
@@ -287,11 +324,24 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		http.Error(w, "blob size is outside the configured limit", http.StatusRequestEntityTooLarge)
 		return
 	}
+	if request.Size > h.transfer.maxTransferSize() {
+		http.Error(w, "blob size is outside the provider transfer limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 	if request.Mode != "" && request.Mode != "auto" && request.Mode != "direct" && request.Mode != "proxy" {
 		http.Error(w, "mode must be auto, direct, or proxy", http.StatusBadRequest)
 		return
 	}
-	if existingSize, err := h.transfer.statBlob(r.Context(), workspace, request.SHA256); err == nil {
+	if existingSize, version, err := h.transfer.statBlobVersion(r.Context(), workspace, request.SHA256); err == nil {
+		if existingSize <= h.readLimit {
+			if err := verifyBlob(h.store, r.Context(), workspace, request.SHA256, existingSize); err != nil {
+				http.Error(w, "stored blob integrity check failed", http.StatusBadGateway)
+				return
+			}
+		} else if err := h.ensureBlobCommit(r.Context(), workspace, request.SHA256, existingSize, version); err != nil {
+			http.Error(w, "stored blob integrity check failed", http.StatusBadGateway)
+			return
+		}
 		blobWriteJSON(w, http.StatusOK, blobInitResponse{SHA256: request.SHA256, Size: existingSize, Parts: []blobUploadPart{}, Existing: true})
 		return
 	} else if !errors.Is(err, errBlobNotFound) {
@@ -310,13 +360,15 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		minPart = h.transferConfig.MinPartSize
 	}
 	maxPart := int64(blobProxyPartLimit)
+	maxParts := blobMaxParts
 	if direct {
 		maxPart = maxBlobPartSize
+		maxParts = blobMaxDirectParts
 		if minPart < 5<<20 {
 			minPart = 5 << 20
 		}
 	}
-	partSize, count, err := chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart)
+	partSize, count, err := chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart, maxParts)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 		return
@@ -326,7 +378,7 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		http.Error(w, "create blob upload", http.StatusInternalServerError)
 		return
 	}
-	session := blobUploadSession{Version: blobUploadVersion, Workspace: workspace, SHA256: request.SHA256, Size: request.Size, PartSize: partSize, Parts: count, Direct: direct, CreatedAt: now, ExpiresAt: now.Add(h.transferConfig.UploadTTL)}
+	session := blobUploadSession{Version: blobUploadVersion, Workspace: workspace, SHA256: request.SHA256, Size: request.Size, PartSize: partSize, Parts: count, Direct: direct, StagingKey: blobUploadStagingKey(workspace, id), CreatedAt: now, ExpiresAt: now.Add(h.transferConfig.UploadTTL)}
 	var parts []blobUploadPart
 	if direct {
 		session.ProviderUploadID, parts, err = h.presign.beginDirect(r.Context(), session, h.transferConfig.UploadTTL)
@@ -335,7 +387,7 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 				blobTransferError(w, err)
 				return
 			}
-			session.Direct, session.ProviderUploadID = false, ""
+			session.Direct, session.ProviderUploadID, session.StagingKey = false, "", ""
 			direct = false
 		}
 		if direct && len(parts) == 1 {
@@ -343,8 +395,9 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		}
 	}
 	if !direct {
+		session.StagingKey = ""
 		maxPart = blobProxyPartLimit
-		partSize, count, err = chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart)
+		partSize, count, err = chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart, blobMaxParts)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
@@ -487,7 +540,7 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	var request blobCompleteRequest
-	if err := decodeBlobJSON(w, r, &request); err != nil {
+	if err := decodeBlobJSONLimit(w, r, &request, blobCompleteJSONLimit); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -501,28 +554,61 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "direct transfer is not configured", http.StatusConflict)
 			return
 		}
+		stagingVerified := false
+		stagingAvailable := true
 		if err := h.presign.finishDirect(r.Context(), *session, request.Parts); err != nil {
-			if size, statErr := h.transfer.statBlob(r.Context(), workspace, session.SHA256); statErr != nil || size != session.Size || verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size) != nil {
-				blobTransferError(w, err)
-				return
+			if verifyErr := h.verifyStagedObject(r.Context(), session.StagingKey, session.SHA256, session.Size); verifyErr != nil {
+				if size, statErr := h.transfer.statBlob(r.Context(), workspace, session.SHA256); statErr != nil || size != session.Size || verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size) != nil {
+					blobTransferError(w, err)
+					return
+				}
+				created, verified, stagingAvailable = false, true, false
+			} else {
+				stagingVerified = true
 			}
-			created, verified = false, true
+		}
+		if stagingAvailable {
+			if !stagingVerified {
+				if err := h.verifyStagedObject(r.Context(), session.StagingKey, session.SHA256, session.Size); err != nil {
+					if size, statErr := h.transfer.statBlob(r.Context(), workspace, session.SHA256); statErr != nil || size != session.Size || verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size) != nil {
+						http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+						return
+					}
+					created, verified, stagingAvailable = false, true, false
+				}
+			}
+			if stagingAvailable {
+				created, err = h.transfer.publishStagedObject(r.Context(), session.StagingKey, blobLogicalKey(workspace, session.SHA256), session.Size)
+				if err != nil {
+					blobStoreError(w, err)
+					return
+				}
+				verified = created
+			}
 		}
 	} else {
 		var err error
 		created, err = h.completeProxyUpload(r.Context(), *session, id)
 		if err != nil {
-			blobTransferError(w, err)
-			return
+			if size, statErr := h.transfer.statBlob(r.Context(), workspace, session.SHA256); statErr != nil || size != session.Size || verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size) != nil {
+				blobTransferError(w, err)
+				return
+			}
+			created, verified = false, true
+		} else {
+			verified = created
 		}
-		verified = created
 	}
-	key := blobLogicalKey(workspace, session.SHA256)
 	if !verified {
 		if err := verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size); err != nil {
-			_ = h.transfer.deleteStagedObject(r.Context(), key)
 			_ = h.deleteUploadSession(r.Context(), *session, id)
 			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+			return
+		}
+	}
+	if session.Size > h.readLimit {
+		if err := h.writeBlobCommit(r.Context(), workspace, session.SHA256); err != nil {
+			blobStoreError(w, err)
 			return
 		}
 	}
@@ -552,6 +638,63 @@ func (h *blobHTTPHandler) completeProxyUpload(ctx context.Context, session blobU
 	return h.transfer.putFinalObject(ctx, blobLogicalKey(session.Workspace, session.SHA256), reader, session.Size)
 }
 
+func (h *blobHTTPHandler) verifyStagedObject(ctx context.Context, key, hash string, size int64) error {
+	r, err := h.transfer.openStagedObject(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(&contextReader{ctx: ctx, r: r}, size+1))
+	if err != nil {
+		return err
+	}
+	if n != size || hex.EncodeToString(digest.Sum(nil)) != hash {
+		return errors.New("blob staging integrity check failed")
+	}
+	return nil
+}
+
+func (h *blobHTTPHandler) writeBlobCommit(ctx context.Context, workspace, hash string) error {
+	size, version, err := h.transfer.statBlobVersion(ctx, workspace, hash)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(blobCommit{Version: 1, SHA256: hash, Size: size, ObjectVersion: version})
+	if err != nil {
+		return err
+	}
+	return h.transfer.putStagedObject(ctx, blobCommitKey(workspace, hash), bytes.NewReader(raw), int64(len(raw)))
+}
+
+func (h *blobHTTPHandler) ensureBlobCommit(ctx context.Context, workspace, hash string, size int64, version string) error {
+	commit, err := h.loadBlobCommit(ctx, workspace, hash)
+	if err == nil && commit.Size == size && (commit.ObjectVersion == "" || version == "" || commit.ObjectVersion == version) {
+		return nil
+	}
+	if err := verifyBlob(h.store, ctx, workspace, hash, size); err != nil {
+		return err
+	}
+	return h.writeBlobCommit(ctx, workspace, hash)
+}
+
+func (h *blobHTTPHandler) loadBlobCommit(ctx context.Context, workspace, hash string) (*blobCommit, error) {
+	r, err := h.transfer.openStagedObject(ctx, blobCommitKey(workspace, hash))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	raw, err := io.ReadAll(io.LimitReader(r, 8<<10))
+	if err != nil {
+		return nil, err
+	}
+	var commit blobCommit
+	if err := json.Unmarshal(raw, &commit); err != nil || commit.Version != 1 || commit.SHA256 != hash || commit.Size < 1 {
+		return nil, errors.New("blob commit metadata is invalid")
+	}
+	return &commit, nil
+}
+
 type blobPartSequenceReader struct {
 	ctx       context.Context
 	store     blobTransferStore
@@ -563,6 +706,76 @@ type blobPartSequenceReader struct {
 	offset    int64
 	current   io.ReadCloser
 	currentNo int
+}
+
+type stagedObjectReader struct {
+	ctx     context.Context
+	store   blobTransferStore
+	key     string
+	size    int64
+	offset  int64
+	current io.ReadCloser
+}
+
+func (r *stagedObjectReader) Read(p []byte) (int, error) {
+	if r.offset >= r.size {
+		return 0, io.EOF
+	}
+	if r.current == nil {
+		current, err := r.store.openStagedObject(r.ctx, r.key)
+		if err != nil {
+			return 0, err
+		}
+		if r.offset > 0 {
+			if _, err := io.CopyN(io.Discard, current, r.offset); err != nil {
+				_ = current.Close()
+				return 0, err
+			}
+		}
+		r.current = current
+	}
+	remaining := r.size - r.offset
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	n, err := r.current.Read(p)
+	r.offset += int64(n)
+	if err != nil && errors.Is(err, io.EOF) && r.offset < r.size {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (r *stagedObjectReader) Seek(offset int64, whence int) (int64, error) {
+	var target int64
+	switch whence {
+	case io.SeekStart:
+		target = offset
+	case io.SeekCurrent:
+		target = r.offset + offset
+	case io.SeekEnd:
+		target = r.size + offset
+	default:
+		return 0, errors.New("invalid staged object seek")
+	}
+	if target < 0 || target > r.size {
+		return 0, errors.New("invalid staged object seek")
+	}
+	if r.current != nil {
+		_ = r.current.Close()
+		r.current = nil
+	}
+	r.offset = target
+	return target, nil
+}
+
+func (r *stagedObjectReader) Close() error {
+	if r.current != nil {
+		err := r.current.Close()
+		r.current = nil
+		return err
+	}
+	return nil
 }
 
 func (r *blobPartSequenceReader) Read(p []byte) (int, error) {
@@ -676,8 +889,14 @@ func (h *blobHTTPHandler) loadUploadSession(ctx context.Context, workspace, id s
 		return nil, errors.New("blob upload session is too large")
 	}
 	var session blobUploadSession
-	if err := json.Unmarshal(raw, &session); err != nil || session.Version != blobUploadVersion || session.Workspace != workspace || !validRevisionHash(session.SHA256) || session.Size < 1 || session.Parts < 1 || session.PartSize < 1 {
+	if err := json.Unmarshal(raw, &session); err != nil || session.Version != blobUploadVersion || session.Workspace != workspace || !validRevisionHash(session.SHA256) || session.Size < 1 || session.Parts < 1 || session.Parts > blobMaxParts || session.PartSize < 1 || session.PartSize > maxBlobPartSize {
 		return nil, errors.New("blob upload session is invalid")
+	}
+	if session.Direct && session.StagingKey != blobUploadStagingKey(workspace, id) {
+		return nil, errors.New("blob upload session is invalid")
+	}
+	if session.Size <= int64(session.Parts-1)*session.PartSize || session.Size > int64(session.Parts)*session.PartSize {
+		return nil, errors.New("blob upload session part layout is invalid")
 	}
 	if !allowExpired && !session.ExpiresAt.After(time.Now()) {
 		return nil, errBlobUploadExpired
@@ -686,8 +905,14 @@ func (h *blobHTTPHandler) loadUploadSession(ctx context.Context, workspace, id s
 }
 
 func (h *blobHTTPHandler) deleteUploadSession(ctx context.Context, session blobUploadSession, id string) error {
-	for number := 1; number <= session.Parts; number++ {
-		if err := h.transfer.deleteStagedObject(ctx, blobUploadPartKey(session.Workspace, id, number)); err != nil && !errors.Is(err, errBlobNotFound) {
+	if session.Direct {
+		if session.StagingKey != "" {
+			if err := h.transfer.deleteStagedObject(ctx, session.StagingKey); err != nil && !errors.Is(err, errBlobNotFound) {
+				return err
+			}
+		}
+	} else {
+		if err := h.deleteProxyParts(ctx, session, id); err != nil {
 			return err
 		}
 	}
@@ -695,6 +920,104 @@ func (h *blobHTTPHandler) deleteUploadSession(ctx context.Context, session blobU
 		return err
 	}
 	return nil
+}
+
+func (h *blobHTTPHandler) deleteProxyParts(ctx context.Context, session blobUploadSession, id string) error {
+	const workers = 8
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for number := range jobs {
+				if err := h.transfer.deleteStagedObject(ctx, blobUploadPartKey(session.Workspace, id, number)); err != nil && !errors.Is(err, errBlobNotFound) {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for number := 1; number <= session.Parts; number++ {
+		select {
+		case jobs <- number:
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return ctx.Err()
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return firstErr
+}
+
+func (h *blobHTTPHandler) reapUploads(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tickCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			h.reapExpiredUploads(tickCtx)
+			cancel()
+		}
+	}
+}
+
+func (h *blobHTTPHandler) reapExpiredUploads(ctx context.Context) {
+	if reaper, ok := h.transfer.(blobMultipartReaper); ok {
+		_ = reaper.abortStaleMultipart(ctx, "blobs/staging/", time.Now().Add(-h.transferConfig.UploadTTL-blobUploadReapGrace))
+	}
+	keys, err := h.transfer.listStagedObjects(ctx, "blobs/uploads/")
+	if err != nil {
+		return
+	}
+	sessions := make(map[string]bool)
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/session") {
+			if rest := strings.TrimPrefix(key, "blobs/uploads/"); strings.Count(rest, "/") == 2 {
+				sessions[strings.TrimSuffix(rest, "/session")] = true
+			}
+		}
+	}
+	now := time.Now()
+	for _, key := range keys {
+		if !strings.HasSuffix(key, "/session") {
+			continue
+		}
+		rest := strings.TrimPrefix(key, "blobs/uploads/")
+		parts := strings.Split(rest, "/")
+		if len(parts) != 3 || parts[2] != "session" || !artifactHTTPID(parts[0]) || !validBlobUploadID(parts[1]) {
+			continue
+		}
+		session, err := h.loadUploadSession(ctx, parts[0], parts[1], true)
+		if err != nil || session.ExpiresAt.Add(blobUploadReapGrace).After(now) {
+			continue
+		}
+		if session.Direct && h.presign != nil {
+			if err := h.presign.abortDirect(ctx, *session); err != nil {
+				continue
+			}
+		}
+		_ = h.deleteUploadSession(ctx, *session, parts[1])
+	}
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/session") {
+			continue
+		}
+		rest := strings.TrimPrefix(key, "blobs/uploads/")
+		if i := strings.Index(rest, "/parts/"); i > 0 && !sessions[rest[:i]] {
+			_ = h.transfer.deleteStagedObject(ctx, key)
+		}
+	}
 }
 
 func (h *blobHTTPHandler) downloadURL(w http.ResponseWriter, r *http.Request, workspace, hash string) {
@@ -721,15 +1044,19 @@ func (h *blobHTTPHandler) downloadURL(w http.ResponseWriter, r *http.Request, wo
 }
 
 func decodeBlobJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	return decodeBlobJSONLimit(w, r, target, blobRequestJSONLimit)
+}
+
+func decodeBlobJSONLimit(w http.ResponseWriter, r *http.Request, target any, limit int64) error {
 	if r.URL.RawQuery != "" {
 		return errors.New("unexpected query")
 	}
 	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, blobRequestJSONLimit+1))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		return errors.New("read request body")
 	}
-	if len(raw) > blobRequestJSONLimit {
+	if int64(len(raw)) > limit {
 		return errors.New("request body is too large")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -746,6 +1073,7 @@ func decodeBlobJSON(w http.ResponseWriter, r *http.Request, target any) error {
 
 func blobWriteJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }

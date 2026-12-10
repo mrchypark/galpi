@@ -149,6 +149,16 @@ func (c *blobCache) acquire(ctx context.Context, key string, load func(context.C
 	}
 }
 
+func (c *blobCache) tryAcquire(key string) *blobCacheLease {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	lease, _ := c.acquireEntryLocked(key)
+	return lease
+}
+
 func (c *blobCache) acquireEntryLocked(key string) (*blobCacheLease, error) {
 	entry := c.entries[key]
 	if entry == nil {

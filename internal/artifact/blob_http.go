@@ -37,6 +37,7 @@ type blobHTTPHandler struct {
 	readLimit      int64
 	slots          chan struct{}
 	cache          *blobCache
+	reaperCancel   context.CancelFunc
 }
 
 type blobStore interface {
@@ -77,14 +78,25 @@ func newBlobHTTPHandler(objects revisionObjects) (interface {
 	if transfer != nil && transferConfig.Direct {
 		h.presign, err = newBlobPresigner(store, transferConfig)
 		if err != nil {
+			if cache != nil {
+				_ = cache.Close()
+			}
 			return nil, err
 		}
+	}
+	if transfer != nil && transferConfig.GCInterval > 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		h.reaperCancel = cancel
+		go h.reapUploads(ctx, transferConfig.GCInterval)
 	}
 	return h, nil
 }
 
 // Close removes this process's private verified blob cache.
 func (h *blobHTTPHandler) Close() error {
+	if h.reaperCancel != nil {
+		h.reaperCancel()
+	}
 	if h.cache == nil {
 		return nil
 	}
@@ -242,6 +254,15 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 		http.Error(w, "invalid blob request", http.StatusBadRequest)
 		return
 	}
+	if h.cache != nil {
+		if lease := h.cache.tryAcquire(workspace + "/" + hash); lease != nil {
+			defer lease.Close()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("ETag", `"`+hash+`"`)
+			http.ServeContent(w, r, hash, time.Time{}, lease.file)
+			return
+		}
+	}
 	if h.transfer != nil {
 		size, err := h.transfer.statBlob(r.Context(), workspace, hash)
 		if err != nil {
@@ -279,16 +300,64 @@ func (h *blobHTTPHandler) streamLargeBlob(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if !ok {
-			http.Error(w, "invalid range", http.StatusBadRequest)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
 		status = http.StatusPartialContent
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, size))
 	}
-	reader, err := h.transfer.openBlobRange(r.Context(), workspace, hash, offset, length)
+	commit, err := h.loadBlobCommit(r.Context(), workspace, hash)
 	if err != nil {
-		blobStoreError(w, err)
+		if verifyErr := verifyBlob(h.store, r.Context(), workspace, hash, size); verifyErr != nil {
+			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+			return
+		}
+		if writeErr := h.writeBlobCommit(r.Context(), workspace, hash); writeErr != nil {
+			http.Error(w, "blob commit metadata is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		commit, err = h.loadBlobCommit(r.Context(), workspace, hash)
+		if err != nil {
+			http.Error(w, "blob commit metadata is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if commit.Size != size {
+		if verifyErr := verifyBlob(h.store, r.Context(), workspace, hash, size); verifyErr != nil {
+			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+			return
+		}
+		if writeErr := h.writeBlobCommit(r.Context(), workspace, hash); writeErr != nil {
+			http.Error(w, "blob commit metadata is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if refreshed, loadErr := h.loadBlobCommit(r.Context(), workspace, hash); loadErr == nil {
+			commit = refreshed
+		}
+	}
+	if commit.Size != size {
+		http.Error(w, "blob commit size does not match", http.StatusConflict)
 		return
+	}
+	reader, err := h.transfer.openBlobRangeVersioned(r.Context(), workspace, hash, offset, length, commit.ObjectVersion)
+	if err != nil {
+		if verifyErr := verifyBlob(h.store, r.Context(), workspace, hash, size); verifyErr != nil {
+			blobStoreError(w, err)
+			return
+		}
+		if writeErr := h.writeBlobCommit(r.Context(), workspace, hash); writeErr != nil {
+			blobStoreError(w, err)
+			return
+		}
+		if refreshed, loadErr := h.loadBlobCommit(r.Context(), workspace, hash); loadErr == nil {
+			commit = refreshed
+		}
+		reader, err = h.transfer.openBlobRangeVersioned(r.Context(), workspace, hash, offset, length, commit.ObjectVersion)
+		if err != nil {
+			blobStoreError(w, err)
+			return
+		}
 	}
 	defer reader.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")

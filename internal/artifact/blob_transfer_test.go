@@ -151,6 +151,29 @@ func TestBlobChunkedUploadLargeSequence(t *testing.T) {
 	}
 }
 
+func TestBlobCompleteAcceptsLargePartLists(t *testing.T) {
+	h, _ := newBlobTestHandler(t, "64")
+	handler := h.(*blobHTTPHandler)
+	handler.transferConfig.PartSize = 4
+	handler.transferConfig.MinPartSize = 4
+	body := []byte("abcd")
+	init := initBlobTestUpload(t, handler, blobInitRequest{SHA256: blobTestHash(string(body)), Size: 4, PartSize: 4, Mode: "proxy"})
+	putBlobTestPart(t, handler, init.Parts[0].URL, body)
+	parts := make([]blobCompletedPart, 200)
+	for i := range parts {
+		parts[i] = blobCompletedPart{Number: i + 1, ETag: strings.Repeat("a", 64)}
+	}
+	raw, _ := json.Marshal(blobCompleteRequest{Parts: parts})
+	if len(raw) <= blobRequestJSONLimit {
+		t.Fatalf("test body is too small: %d", len(raw))
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+init.UploadID+"/complete", bytes.NewReader(raw)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("large complete status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
 type eofBoundaryStore struct{ *blobMemoryStore }
 
 func (s eofBoundaryStore) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -195,13 +218,29 @@ func TestBlobPartSequenceReaderContinuesAfterBoundaryEOF(t *testing.T) {
 	}
 }
 
+func TestBlobExpiredUploadReaperRemovesSessionAndParts(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	id := "0123456789abcdef0123456789abcdef"
+	session := blobUploadSession{Version: 1, Workspace: "alpha", SHA256: blobTestHash("abcd"), Size: 4, PartSize: 4, Parts: 1, CreatedAt: time.Now().Add(-26 * time.Hour), ExpiresAt: time.Now().Add(-25 * time.Hour)}
+	raw, _ := json.Marshal(session)
+	objects.objects[blobUploadSessionKey("alpha", id)] = raw
+	objects.objects[blobUploadPartKey("alpha", id, 1)] = []byte("abcd")
+	handler := &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 64, slots: make(chan struct{}, 1)}
+	handler.reapExpiredUploads(context.Background())
+	if objects.objects[blobUploadSessionKey("alpha", id)] != nil || objects.objects[blobUploadPartKey("alpha", id, 1)] != nil {
+		t.Fatal("reaper left expired upload objects behind")
+	}
+}
+
 func TestBlobLargeRangeStreamsWithoutVerifiedSpool(t *testing.T) {
 	objects := &blobMemoryStore{objects: map[string][]byte{}}
 	body := []byte("0123456789abcdef")
-	objects.objects[blobLogicalKey("alpha", blobTestHash(string(body)))] = body
+	hash := blobTestHash(string(body))
+	objects.objects[blobLogicalKey("alpha", hash)] = body
+	commit, _ := json.Marshal(blobCommit{Version: 1, SHA256: hash, Size: int64(len(body)), ObjectVersion: hash})
+	objects.objects[blobCommitKey("alpha", hash)] = commit
 	t.Setenv("ARTIFACT_BLOB_MAX_BYTES", "64")
 	h := &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 8, slots: make(chan struct{}, 1)}
-	hash := blobTestHash(string(body))
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash, nil)
 	r.Header.Set("Range", "bytes=4-9")
@@ -222,6 +261,54 @@ func TestBlobLargeRangeStreamsWithoutVerifiedSpool(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusRequestedRangeNotSatisfiable {
 		t.Fatalf("unsatisfiable status=%d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash, nil)
+	r.Header.Set("Range", "bytes=wrong")
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("malformed status=%d", w.Code)
+	}
+}
+
+func TestBlobLargeRangeRepairsMissingCommitMetadata(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	body := []byte("0123456789abcdef")
+	hash := blobTestHash(string(body))
+	objects.objects[blobLogicalKey("alpha", hash)] = body
+	t.Setenv("ARTIFACT_BLOB_MAX_BYTES", "64")
+	h := &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 8, slots: make(chan struct{}, 1)}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash, nil)
+	r.Header.Set("Range", "bytes=0-3")
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusPartialContent || w.Body.String() != "0123" {
+		t.Fatalf("missing commit status=%d body=%q", w.Code, w.Body.String())
+	}
+	if objects.objects[blobCommitKey("alpha", hash)] == nil {
+		t.Fatal("missing commit metadata was not repaired")
+	}
+}
+
+func TestBlobLargeRangeRepairsStaleCommitVersion(t *testing.T) {
+	objects := &blobMemoryStore{objects: map[string][]byte{}}
+	body := []byte("0123456789abcdef")
+	hash := blobTestHash(string(body))
+	objects.objects[blobLogicalKey("alpha", hash)] = body
+	commit, _ := json.Marshal(blobCommit{Version: 1, SHA256: hash, Size: int64(len(body)), ObjectVersion: "stale"})
+	objects.objects[blobCommitKey("alpha", hash)] = commit
+	t.Setenv("ARTIFACT_BLOB_MAX_BYTES", "64")
+	h := &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: 64, readLimit: 8, slots: make(chan struct{}, 1)}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/alpha/"+hash, nil)
+	r.Header.Set("Range", "bytes=0-3")
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusPartialContent || w.Body.String() != "0123" {
+		t.Fatalf("stale version status=%d body=%q", w.Code, w.Body.String())
+	}
+	var repaired blobCommit
+	if err := json.Unmarshal(objects.objects[blobCommitKey("alpha", hash)], &repaired); err != nil || repaired.ObjectVersion != hash {
+		t.Fatalf("stale commit was not repaired: %+v err=%v", repaired, err)
 	}
 }
 
