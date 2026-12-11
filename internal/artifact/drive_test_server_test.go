@@ -227,10 +227,10 @@ func driveUploadRange(value string) (start, end, total int64, final, ok bool) {
 	if parts[1] == "*" {
 		return start, end, 0, false, start >= 0 && end >= start
 	}
-	if total, err = strconv.ParseInt(parts[1], 10, 64); err != nil || total != end+1 {
+	if total, err = strconv.ParseInt(parts[1], 10, 64); err != nil || total < end+1 {
 		return 0, 0, 0, false, false
 	}
-	return start, end, total, true, true
+	return start, end, total, total == end+1, true
 }
 
 func (s *driveTestServer) finishCreate(w http.ResponseWriter, file driveTestFile, body []byte) {
@@ -409,5 +409,9 @@ func newDriveTestObjects(t interface {
 	t.Helper()
 	server := newDriveTestServer(t)
 	control := newDriveTestControl()
-	return &driveRevisionObjects{revisionObjects: control, generationBodyProtector: control, revisionBodyMetadataLister: control, service: server.service(t), prefix: "test", folderID: "folder-1", accountID: "account-1", record: control.record}, server, control
+	objects, err := newDriveRevisionObjects(control, "test", "folder-1", "account-1", server.service(t), server.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return objects, server, control
 }

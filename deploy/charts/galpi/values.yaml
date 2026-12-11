@@ -14,6 +14,13 @@ artifact:
   revisionUploadConcurrency: 1
   blobCacheBytes: 0
   blobMaxBytes: 268435456
+  blobS3PublicEndpoint: ""
+  blobUploadTTL: 15m
+  blobDownloadURLTTL: 5m
+  blobUploadGCInterval: 1h
+  blobCapabilityTTL: 1h
+  blobPartSize: 0
+  blobDirectTransfer: true
   durability: async
   gc:
     interval: "1h"

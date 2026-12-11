@@ -35,12 +35,12 @@ func (f *fakeOutboxExecutor) Query(_ context.Context, _ string, args ...any) ([]
 func makeTestEvent(opID, resID string, createdAt time.Time) EventRecord {
 	return EventRecord{
 		Kind:        KindDomain,
-		EventType:   "knowledge.binding.written",
+		EventType:   "artifact.binding.written",
 		Phase:       "committed",
 		Outcome:     OutcomeCommitted,
 		WorkspaceID: "ws-1",
 		Actor:       "user-1",
-		Action:      "galpi.knowledge.binding.write",
+		Action:      "galpi.binding.write",
 		OperationID: opID,
 		Causation:   Causation{Source: "http", AttemptID: "att-" + opID},
 		SourceRef:   SourceRef{Provider: "galpi", ResourceType: "binding", ResourceID: resID},

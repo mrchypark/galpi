@@ -74,7 +74,7 @@ func configureRevisionBodyStore(ctx context.Context, index *rhizaStore, control 
 		if err != nil {
 			return nil, errors.New("create Google Drive client failed")
 		}
-		objects, err = newDriveRevisionObjects(control, prefix, cfg.FolderID, cfg.Goauthy.AccountID, service)
+		objects, err = newDriveRevisionObjects(control, prefix, cfg.FolderID, cfg.Goauthy.AccountID, service, client)
 		if err != nil {
 			return nil, err
 		}

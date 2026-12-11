@@ -146,6 +146,9 @@ func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error 
 	if _, err := artifactBlobBodyLimit(); err != nil {
 		return err
 	}
+	if _, err := blobTransferConfigFromEnv(); err != nil {
+		return err
+	}
 	if !cfg.Local {
 		if err := validateRhizaHAIdentity(cfg); err != nil {
 			return err

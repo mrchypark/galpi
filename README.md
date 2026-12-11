@@ -62,6 +62,10 @@ this optional backend with `ARTIFACT_DRIVE_CONFIG`; see
 [Google Drive bodies](docs/google-drive.md). The public Galpi API remains
 unauthenticated.
 
+Large blobs use upload sessions with direct S3, GCS, or Azure signed URLs and
+a gateway part fallback. See
+[Large blob transfers](docs/artifact-service.md#large-blob-transfers).
+
 Automatic cleanup and its recovery limits are described in
 [Automatic cleanup and recovery limits](docs/automatic-cleanup.md).
 

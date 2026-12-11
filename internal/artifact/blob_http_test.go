@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/api/googleapi"
 )
@@ -75,6 +76,139 @@ func (s *blobMemoryStore) open(_ context.Context, workspace, hash string) (io.Re
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
+func (s *blobMemoryStore) putStagedObject(_ context.Context, key string, body io.ReadSeeker, size int64) error {
+	data, err := io.ReadAll(io.LimitReader(body, size+1))
+	if err != nil || int64(len(data)) != size {
+		return errors.New("read staged object")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.objects[key] = bytes.Clone(data)
+	return nil
+}
+
+func (s *blobMemoryStore) putStagedObjectIfAbsent(_ context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	data, err := io.ReadAll(io.LimitReader(body, size+1))
+	if err != nil || int64(len(data)) != size {
+		return false, errors.New("read staged object")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.objects[key]; ok {
+		return false, nil
+	}
+	s.objects[key] = bytes.Clone(data)
+	return true, nil
+}
+
+func (s *blobMemoryStore) maxTransferSize() int64 { return maxConfiguredBlobBytes }
+
+func (s *blobMemoryStore) openStagedObject(_ context.Context, key string) (io.ReadCloser, error) {
+	s.mu.Lock()
+	data, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return nil, errBlobNotFound
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+func (s *blobMemoryStore) deleteStagedObject(_ context.Context, key string) error {
+	s.mu.Lock()
+	delete(s.objects, key)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *blobMemoryStore) listStagedObjects(_ context.Context, prefix string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keys []string
+	for key := range s.objects {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+func (s *blobMemoryStore) putFinalObject(_ context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	data, err := io.ReadAll(io.LimitReader(body, size+1))
+	if err != nil || int64(len(data)) != size {
+		return false, errors.New("read staged object")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.objects[key]; ok {
+		if !bytes.Equal(existing, data) {
+			return false, errors.New("immutable staged object collision")
+		}
+		return false, nil
+	}
+	s.objects[key] = bytes.Clone(data)
+	return true, nil
+}
+
+func (s *blobMemoryStore) publishStagedObject(_ context.Context, stagingKey, finalKey string, size int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.objects[stagingKey]
+	if !ok || int64(len(data)) != size {
+		return false, errors.New("staged object is missing")
+	}
+	if existing, ok := s.objects[finalKey]; ok {
+		if !bytes.Equal(existing, data) {
+			return false, errors.New("immutable staged object collision")
+		}
+		return false, nil
+	}
+	s.objects[finalKey] = bytes.Clone(data)
+	return true, nil
+}
+
+func (s *blobMemoryStore) statBlob(_ context.Context, workspace, hash string) (int64, error) {
+	size, _, err := s.statBlobVersion(nil, workspace, hash)
+	return size, err
+}
+
+func (s *blobMemoryStore) statBlobVersion(_ context.Context, workspace, hash string) (int64, string, error) {
+	key, err := blobObjectKey("", workspace, hash)
+	if err != nil {
+		return 0, "", err
+	}
+	s.mu.Lock()
+	data, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return 0, "", errBlobNotFound
+	}
+	return int64(len(data)), hash, nil
+}
+
+func (s *blobMemoryStore) openBlobRange(_ context.Context, workspace, hash string, offset, length int64) (io.ReadCloser, error) {
+	return s.openBlobRangeVersioned(nil, workspace, hash, offset, length, "")
+}
+
+func (s *blobMemoryStore) openBlobRangeVersioned(_ context.Context, workspace, hash string, offset, length int64, version string) (io.ReadCloser, error) {
+	if version != "" && version != hash {
+		return nil, errors.New("blob version mismatch")
+	}
+	key, err := blobObjectKey("", workspace, hash)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	data, ok := s.objects[key]
+	s.mu.Unlock()
+	if !ok {
+		return nil, errBlobNotFound
+	}
+	if offset < 0 || length < 0 || offset+length > int64(len(data)) {
+		return nil, errors.New("invalid blob range")
+	}
+	return io.NopCloser(bytes.NewReader(data[offset : offset+length])), nil
+}
+
 func newBlobTestHandler(t *testing.T, limit string) (http.Handler, *blobMemoryStore) {
 	t.Helper()
 	t.Setenv("ARTIFACT_BLOB_MAX_BYTES", limit)
@@ -88,7 +222,7 @@ func newBlobTestHandlerWithStore(t *testing.T, objects *blobMemoryStore) http.Ha
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &blobHTTPHandler{store: objects, limit: bodyLimit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency)}
+	return &blobHTTPHandler{store: objects, transfer: objects, transferConfig: blobTransferConfig{UploadTTL: time.Hour, DownloadTTL: time.Minute}, limit: bodyLimit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency)}
 }
 
 func TestBlobHTTPUploadDeduplicatesAndServesRange(t *testing.T) {

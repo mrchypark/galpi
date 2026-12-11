@@ -148,21 +148,21 @@ func TestArtifactMetadataOperationAndIdempotency(t *testing.T) {
 	}
 	store := artifactStore{index: index}
 	operation := "event-1:committed"
-	id, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "knowledge:write", "galpi.user+1", []byte("body"))
+	id, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "artifact:write", "galpi.user+1", []byte("body"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if retry, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "knowledge:write", "galpi.user+1", []byte("body")); err != nil || retry != id {
+	if retry, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "artifact:write", "galpi.user+1", []byte("body")); err != nil || retry != id {
 		t.Fatalf("retry=%q err=%v", retry, err)
 	}
 	if _, err := store.appendWithMetadata(ctx, "w", "pages", "home", "", operation, "knowledge:publish", "galpi.user+1", []byte("body")); !errors.Is(err, errRevisionConflict) {
 		t.Fatalf("action conflict=%v", err)
 	}
 	gotID, record, body, err := store.operation(ctx, "w", "pages", "home", operation)
-	if err != nil || gotID != id || record.Operation != operation || record.Action != "knowledge:write" || record.Actor != "galpi.user+1" || string(body) != "body" {
+	if err != nil || gotID != id || record.Operation != operation || record.Action != "artifact:write" || record.Actor != "galpi.user+1" || string(body) != "body" {
 		t.Fatalf("operation=%q record=%+v body=%q err=%v", gotID, record, body, err)
 	}
-	if _, err := store.appendWithMetadata(ctx, "w", "pages", "other", "", "event-2:committed", "knowledge:write", "galpi:bad", nil); err == nil {
+	if _, err := store.appendWithMetadata(ctx, "w", "pages", "other", "", "event-2:committed", "artifact:write", "galpi:bad", nil); err == nil {
 		t.Fatal("invalid actor accepted")
 	}
 }

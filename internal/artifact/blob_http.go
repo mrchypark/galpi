@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,11 +29,16 @@ var errBlobNotFound = errors.New("blob not found")
 // blobUploadConcurrency bounds concurrent spool operations. The process needs
 // temporary disk space for two 1 GiB verified reads after a limit reduction.
 type blobHTTPHandler struct {
-	store     blobStore
-	limit     int64
-	readLimit int64
-	slots     chan struct{}
-	cache     *blobCache
+	store          blobStore
+	transfer       blobTransferStore
+	presign        blobPresigner
+	transferConfig blobTransferConfig
+	limit          int64
+	readLimit      int64
+	slots          chan struct{}
+	cache          *blobCache
+	reaperCancel   context.CancelFunc
+	reaperDone     chan struct{}
 }
 
 type blobStore interface {
@@ -60,15 +66,45 @@ func newBlobHTTPHandler(objects revisionObjects) (interface {
 	if err != nil {
 		return nil, err
 	}
+	transferConfig, err := blobTransferConfigFromEnv()
+	if err != nil {
+		return nil, fmt.Errorf("blob transfer config: %w", err)
+	}
+	transfer, _ := store.(blobTransferStore)
 	cache, err := newBlobCacheFromEnv()
 	if err != nil {
 		return nil, err
 	}
-	return &blobHTTPHandler{store: store, limit: limit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency), cache: cache}, nil
+	h := &blobHTTPHandler{store: store, transfer: transfer, transferConfig: transferConfig, limit: limit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency), cache: cache}
+	if transfer != nil && transferConfig.Direct {
+		h.presign, err = newBlobPresigner(store, transferConfig)
+		if err != nil {
+			if cache != nil {
+				_ = cache.Close()
+			}
+			return nil, err
+		}
+	}
+	if transfer != nil && transferConfig.GCInterval > 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		h.reaperCancel = cancel
+		h.reaperDone = make(chan struct{})
+		go func() {
+			defer close(h.reaperDone)
+			h.reapUploads(ctx, transferConfig.GCInterval)
+		}()
+	}
+	return h, nil
 }
 
 // Close removes this process's private verified blob cache.
 func (h *blobHTTPHandler) Close() error {
+	if h.reaperCancel != nil {
+		h.reaperCancel()
+		if h.reaperDone != nil {
+			<-h.reaperDone
+		}
+	}
 	if h.cache == nil {
 		return nil
 	}
@@ -80,7 +116,26 @@ func (h *blobHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ambiguous request target", http.StatusBadRequest)
 		return
 	}
-	workspace, hash, ok := blobHTTPPath(r.URL.Path)
+	if strings.HasPrefix(r.URL.Path, blobCapabilityPrefix) {
+		h.serveCapability(w, r)
+		return
+	}
+	tail, ok := strings.CutPrefix(r.URL.Path, blobHTTPPrefix)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	parts := strings.Split(tail, "/")
+	if len(parts) < 1 || !artifactHTTPID(parts[0]) {
+		http.NotFound(w, r)
+		return
+	}
+	workspace := parts[0]
+	if len(parts) >= 2 && parts[1] == "uploads" {
+		h.serveUpload(w, r, workspace, parts[2:])
+		return
+	}
+	hash, ok := blobHashRoute(parts)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -88,6 +143,8 @@ func (h *blobHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodPost && hash == "":
 		h.upload(w, r, workspace)
+	case r.Method == http.MethodGet && hash != "" && strings.HasSuffix(r.URL.Path, "/download-url"):
+		h.downloadURL(w, r, workspace, hash)
 	case r.Method == http.MethodGet && hash != "":
 		h.download(w, r, workspace, hash)
 	default:
@@ -95,19 +152,17 @@ func (h *blobHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func blobHTTPPath(path string) (workspace, hash string, ok bool) {
-	tail, ok := strings.CutPrefix(path, blobHTTPPrefix)
-	if !ok {
-		return "", "", false
+func blobHashRoute(parts []string) (string, bool) {
+	switch {
+	case len(parts) == 1:
+		return "", true
+	case len(parts) == 2 && validRevisionHash(parts[1]):
+		return parts[1], true
+	case len(parts) == 3 && validRevisionHash(parts[1]) && parts[2] == "download-url":
+		return parts[1], true
+	default:
+		return "", false
 	}
-	parts := strings.Split(tail, "/")
-	if len(parts) == 1 && artifactHTTPID(parts[0]) {
-		return parts[0], "", true
-	}
-	if len(parts) == 2 && artifactHTTPID(parts[0]) && validRevisionHash(parts[1]) {
-		return parts[0], parts[1], true
-	}
-	return "", "", false
 }
 
 func (h *blobHTTPHandler) upload(w http.ResponseWriter, r *http.Request, workspace string) {
@@ -119,8 +174,8 @@ func (h *blobHTTPHandler) upload(w http.ResponseWriter, r *http.Request, workspa
 		http.Error(w, "blob body is required", http.StatusBadRequest)
 		return
 	}
-	if r.ContentLength > h.limit {
-		http.Error(w, "blob size is outside the configured limit", http.StatusRequestEntityTooLarge)
+	if r.ContentLength > h.limit || r.ContentLength > blobSingleRequestLimit {
+		http.Error(w, "blob exceeds the single-request limit; use an upload session", http.StatusRequestEntityTooLarge)
 		return
 	}
 	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(blobUploadReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
@@ -133,7 +188,11 @@ func (h *blobHTTPHandler) upload(w http.ResponseWriter, r *http.Request, workspa
 	case <-r.Context().Done():
 		return
 	}
-	file, size, hash, err := stageBlob(r.Context(), r.Body, h.limit)
+	limit := h.limit
+	if limit > blobSingleRequestLimit {
+		limit = blobSingleRequestLimit
+	}
+	file, size, hash, err := stageBlob(r.Context(), r.Body, limit)
 	if err != nil {
 		blobUploadError(w, err)
 		return
@@ -207,6 +266,26 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 		http.Error(w, "invalid blob request", http.StatusBadRequest)
 		return
 	}
+	if h.cache != nil {
+		if lease := h.cache.tryAcquire(workspace + "/" + hash); lease != nil {
+			defer lease.Close()
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("ETag", `"`+hash+`"`)
+			http.ServeContent(w, r, hash, time.Time{}, lease.file)
+			return
+		}
+	}
+	if h.transfer != nil {
+		size, err := h.transfer.statBlob(r.Context(), workspace, hash)
+		if err != nil {
+			blobStoreError(w, err)
+			return
+		}
+		if size > h.readLimit {
+			h.streamLargeBlob(w, r, workspace, hash, size)
+			return
+		}
+	}
 	lease, err := h.cachedBlob(r.Context(), workspace, hash)
 	if err != nil {
 		blobStoreError(w, err)
@@ -216,6 +295,127 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("ETag", `"`+hash+`"`)
 	http.ServeContent(w, r, hash, time.Time{}, lease.file)
+}
+
+// streamLargeBlob serves objects above the verified-read ceiling without
+// downloading the whole object to temporary storage. Integrity is checked when
+// the upload completes; range reads rely on the provider's object checksums.
+func (h *blobHTTPHandler) streamLargeBlob(w http.ResponseWriter, r *http.Request, workspace, hash string, size int64) {
+	offset, length := int64(0), size
+	status := http.StatusOK
+	if value := r.Header.Get("Range"); value != "" {
+		var ok, unsatisfiable bool
+		offset, length, ok, unsatisfiable = blobByteRange(value, size)
+		if unsatisfiable {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if !ok {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		status = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, size))
+	}
+	commit, err := h.loadBlobCommit(r.Context(), workspace, hash)
+	if err != nil {
+		if verifyErr := verifyBlob(h.store, r.Context(), workspace, hash, size); verifyErr != nil {
+			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+			return
+		}
+		if writeErr := h.writeBlobCommit(r.Context(), workspace, hash); writeErr != nil {
+			http.Error(w, "blob commit metadata is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		commit, err = h.loadBlobCommit(r.Context(), workspace, hash)
+		if err != nil {
+			http.Error(w, "blob commit metadata is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if commit.Size != size {
+		if verifyErr := verifyBlob(h.store, r.Context(), workspace, hash, size); verifyErr != nil {
+			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+			return
+		}
+		if writeErr := h.writeBlobCommit(r.Context(), workspace, hash); writeErr != nil {
+			http.Error(w, "blob commit metadata is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if refreshed, loadErr := h.loadBlobCommit(r.Context(), workspace, hash); loadErr == nil {
+			commit = refreshed
+		}
+	}
+	if commit.Size != size {
+		http.Error(w, "blob commit size does not match", http.StatusConflict)
+		return
+	}
+	reader, err := h.transfer.openBlobRangeVersioned(r.Context(), workspace, hash, offset, length, commit.ObjectVersion)
+	if err != nil {
+		if verifyErr := verifyBlob(h.store, r.Context(), workspace, hash, size); verifyErr != nil {
+			blobStoreError(w, err)
+			return
+		}
+		if writeErr := h.writeBlobCommit(r.Context(), workspace, hash); writeErr != nil {
+			blobStoreError(w, err)
+			return
+		}
+		if refreshed, loadErr := h.loadBlobCommit(r.Context(), workspace, hash); loadErr == nil {
+			commit = refreshed
+		}
+		reader, err = h.transfer.openBlobRangeVersioned(r.Context(), workspace, hash, offset, length, commit.ObjectVersion)
+		if err != nil {
+			blobStoreError(w, err)
+			return
+		}
+	}
+	defer reader.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.Header().Set("ETag", `"`+hash+`"`)
+	w.WriteHeader(status)
+	_, _ = io.CopyN(w, &contextReader{ctx: r.Context(), r: reader}, length)
+}
+
+func blobByteRange(value string, size int64) (offset, length int64, ok, unsatisfiable bool) {
+	if size < 1 || !strings.HasPrefix(value, "bytes=") || strings.Contains(value, ",") {
+		return 0, 0, false, false
+	}
+	startText, endText, found := strings.Cut(strings.TrimPrefix(value, "bytes="), "-")
+	if !found {
+		return 0, 0, false, false
+	}
+	if startText == "" {
+		suffix, err := strconv.ParseInt(endText, 10, 64)
+		if err != nil || suffix < 1 {
+			return 0, 0, false, false
+		}
+		if suffix > size {
+			suffix = size
+		}
+		return size - suffix, suffix, true, false
+	}
+	start, err := strconv.ParseInt(startText, 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, false, false
+	}
+	end := size - 1
+	if endText != "" {
+		end, err = strconv.ParseInt(endText, 10, 64)
+		if err != nil || end < start {
+			return 0, 0, false, false
+		}
+		if end >= size {
+			end = size - 1
+		}
+	}
+	if start >= size {
+		return 0, 0, false, true
+	}
+	return start, end - start + 1, true, false
 }
 
 func (h *blobHTTPHandler) cachedBlob(ctx context.Context, workspace, hash string) (*blobCacheLease, error) {

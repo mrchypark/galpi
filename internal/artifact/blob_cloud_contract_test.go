@@ -62,7 +62,8 @@ func TestBlobHTTPCloudContract(t *testing.T) {
 			if closer != nil {
 				t.Cleanup(func() { _ = closer.Close() })
 			}
-			t.Setenv("ARTIFACT_BLOB_MAX_BYTES", "1048576")
+			t.Setenv("ARTIFACT_BLOB_MAX_BYTES", "8388608")
+			t.Setenv("ARTIFACT_BLOB_PART_SIZE", "1048576")
 			t.Setenv("ARTIFACT_BLOB_CACHE_BYTES", "1048576")
 			h, err := newBlobHTTPHandler(objects)
 			if err != nil {
@@ -107,6 +108,35 @@ func TestBlobHTTPCloudContract(t *testing.T) {
 			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/blobs/workspaces/beta/"+hash, nil))
 			if w.Code != http.StatusNotFound {
 				t.Fatalf("workspace isolation status=%d", w.Code)
+			}
+			chunked := bytes.Repeat([]byte("chunked-contract-"), (2*1024*1024)/16+1)
+			chunkedSum := sha256.Sum256(chunked)
+			chunkedSHA := hex.EncodeToString(chunkedSum[:])
+			initBody, _ := json.Marshal(blobInitRequest{SHA256: chunkedSHA, Size: int64(len(chunked)), PartSize: 1 << 20, Mode: "proxy"})
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/init", bytes.NewReader(initBody)))
+			if w.Code != http.StatusCreated {
+				t.Fatalf("chunk init status=%d body=%s", w.Code, w.Body.String())
+			}
+			var upload blobInitResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &upload); err != nil {
+				t.Fatal(err)
+			}
+			for i, part := range upload.Parts {
+				start, end := i*(1<<20), (i+1)*(1<<20)
+				if end > len(chunked) {
+					end = len(chunked)
+				}
+				w = httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, part.URL, bytes.NewReader(chunked[start:end])))
+				if w.Code != http.StatusNoContent {
+					t.Fatalf("chunk part %d status=%d body=%s", part.Number, w.Code, w.Body.String())
+				}
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/blobs/workspaces/alpha/uploads/"+upload.UploadID+"/complete", bytes.NewReader([]byte(`{}`))))
+			if w.Code != http.StatusCreated {
+				t.Fatalf("chunk complete status=%d body=%s", w.Code, w.Body.String())
 			}
 		})
 	}

@@ -126,6 +126,24 @@ spec:
               value: {{ printf "%.0f" (float64 .Values.artifact.blobCacheBytes) | quote }}
             - name: ARTIFACT_BLOB_MAX_BYTES
               value: {{ printf "%.0f" (float64 .Values.artifact.blobMaxBytes) | quote }}
+            {{- if .Values.artifact.blobS3PublicEndpoint }}
+            - name: ARTIFACT_BLOB_S3_PUBLIC_ENDPOINT
+              value: {{ .Values.artifact.blobS3PublicEndpoint | quote }}
+            {{- end }}
+            - name: ARTIFACT_BLOB_UPLOAD_TTL
+              value: {{ .Values.artifact.blobUploadTTL | quote }}
+            - name: ARTIFACT_BLOB_DOWNLOAD_URL_TTL
+              value: {{ .Values.artifact.blobDownloadURLTTL | quote }}
+            - name: ARTIFACT_BLOB_UPLOAD_GC_INTERVAL
+              value: {{ .Values.artifact.blobUploadGCInterval | quote }}
+            - name: ARTIFACT_BLOB_CAPABILITY_TTL
+              value: {{ .Values.artifact.blobCapabilityTTL | quote }}
+            {{- if .Values.artifact.blobPartSize }}
+            - name: ARTIFACT_BLOB_PART_SIZE
+              value: {{ printf "%.0f" (float64 .Values.artifact.blobPartSize) | quote }}
+            {{- end }}
+            - name: ARTIFACT_BLOB_DIRECT_TRANSFER
+              value: {{ .Values.artifact.blobDirectTransfer | quote }}
             - name: ARTIFACT_RHIZA_MODE
               value: cluster
             - name: RHIZA_NODE_ID
@@ -353,6 +371,24 @@ spec:
               value: {{ printf "%.0f" (float64 .Values.artifact.blobCacheBytes) | quote }}
             - name: ARTIFACT_BLOB_MAX_BYTES
               value: {{ printf "%.0f" (float64 .Values.artifact.blobMaxBytes) | quote }}
+            {{- if .Values.artifact.blobS3PublicEndpoint }}
+            - name: ARTIFACT_BLOB_S3_PUBLIC_ENDPOINT
+              value: {{ .Values.artifact.blobS3PublicEndpoint | quote }}
+            {{- end }}
+            - name: ARTIFACT_BLOB_UPLOAD_TTL
+              value: {{ .Values.artifact.blobUploadTTL | quote }}
+            - name: ARTIFACT_BLOB_DOWNLOAD_URL_TTL
+              value: {{ .Values.artifact.blobDownloadURLTTL | quote }}
+            - name: ARTIFACT_BLOB_UPLOAD_GC_INTERVAL
+              value: {{ .Values.artifact.blobUploadGCInterval | quote }}
+            - name: ARTIFACT_BLOB_CAPABILITY_TTL
+              value: {{ .Values.artifact.blobCapabilityTTL | quote }}
+            {{- if .Values.artifact.blobPartSize }}
+            - name: ARTIFACT_BLOB_PART_SIZE
+              value: {{ printf "%.0f" (float64 .Values.artifact.blobPartSize) | quote }}
+            {{- end }}
+            - name: ARTIFACT_BLOB_DIRECT_TRANSFER
+              value: {{ .Values.artifact.blobDirectTransfer | quote }}
             {{- if .Values.artifact.caConfigMap }}
             - name: SSL_CERT_FILE
               value: /etc/artifact/ca/ca-certificates.crt

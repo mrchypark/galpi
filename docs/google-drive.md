@@ -94,6 +94,36 @@ The configured OAuth connection must be able to create, read, and delete files
 in the selected folder. Do not edit, move, convert, trash, or delete Galpi files
 through the Drive UI or another application.
 
+## Large blob resumable relay
+
+Blob uploads up to 256 MiB can arrive through the normal single request path.
+For larger blobs, Galpi creates a Google Drive resumable upload session and
+returns parts that point back to Galpi. Each part is forwarded to the same
+Drive session, in order, at its part offset. Galpi does not store those parts
+in the artifact object store or reassemble them later. The final part finalizes
+the Drive file, and `complete` verifies the full stored SHA-256 before returning
+the receipt. The Drive provider limit is 5 TB and the relay accepts at most
+20,000 parts of 256 MiB.
+
+Completion downloads the full Drive body to verify its SHA-256. Large files can
+therefore take a long time to complete, and the client timeout must cover a full
+read. Google Workspace accounts can also have a daily upload quota of 750 GB per
+24 hours.
+
+The resumable session URL is stored in the durable upload session record. Any
+replica can continue the upload, but parts must arrive in order. An expired or
+aborted session cancels the Drive session. Drive file IDs remain in the durable
+mapping, as with small bodies.
+
+For clients that must send one original request, use `mode: "single"` at
+`uploads/init`. Galpi returns a one-time `single_url` and a Drive resumable
+session. The client sends one PUT with the exact declared `Content-Length` to a
+dedicated capability ingress. Galpi streams the body to Drive without storing it
+on local disk or in the artifact object store. The token is consumed by the
+first attempt and expires after `ARTIFACT_BLOB_CAPABILITY_TTL`. The capability
+URL is a bearer credential and must be protected by a dedicated ingress and
+network policy.
+
 Galpi retains Drive ID mappings after body deletion. This handles lost upload
 acknowledgements and delayed file creation. Retained mappings can increase
 metadata scan cost. Do not delete a mapping or marker independently.
@@ -149,6 +179,7 @@ checks both revision bodies, release rollback, and operation retries.
 ```sh
 go test ./...
 go test -race ./internal/artifact -run '^TestDrive' -count=1
+go test ./internal/artifact -run '^TestDriveResumableBlobUpload$' -count=1
 ./scripts/rhiza-cloud-contract.sh
 sh deploy/charts/galpi/tests/drive-render.sh
 ```

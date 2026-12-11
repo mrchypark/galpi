@@ -30,8 +30,8 @@ const (
 	// is not set.
 	rhizaDefaultDir = ".galpi/rhiza"
 
-	// rhizaNodeID stays stable so existing local archives can reopen. Changing
-	// it would change the identity stored with those archives.
+	// rhizaNodeID is the identity written to local archives and pending journal
+	// entries.
 	rhizaNodeID = "galpi-1"
 
 	// rhizaReadyTimeout bounds how long startup waits for the local engine to
