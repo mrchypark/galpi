@@ -203,6 +203,41 @@ func (s *driveRevisionObjects) openBody(ctx context.Context, key string, raw boo
 	return resp.Body, nil
 }
 
+func (s *driveRevisionObjects) openBodyRange(ctx context.Context, key string, raw bool, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length < 1 || s.client == nil || s.service == nil {
+		return nil, errors.New("invalid Drive body range")
+	}
+	m, err := s.bodyMetadata(ctx, key, raw)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(s.service.BasePath, "/") + "/files/" + m.ID + "?alt=media&supportsAllDrives=true"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	response, err := s.client.Do(request)
+	if err != nil {
+		return nil, driveStorageError(ctx, "range download", err)
+	}
+	if response.StatusCode == http.StatusNotFound {
+		_ = response.Body.Close()
+		return nil, errRevisionObjectNotFound
+	}
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		_ = response.Body.Close()
+		return nil, driveStorageError(ctx, "range download", &googleapi.Error{Code: response.StatusCode})
+	}
+	if response.StatusCode == http.StatusOK && offset > 0 {
+		if _, err := io.CopyN(io.Discard, response.Body, offset); err != nil {
+			_ = response.Body.Close()
+			return nil, err
+		}
+	}
+	return &limitedReadCloser{Reader: io.LimitReader(response.Body, length), closer: response.Body}, nil
+}
+
 func (s *driveRevisionObjects) bodyMetadata(ctx context.Context, key string, raw bool) (driveBodyMapping, error) {
 	m, err := s.loadMapping(ctx, key, raw)
 	if err != nil {

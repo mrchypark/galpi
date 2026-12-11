@@ -105,6 +105,11 @@ the Drive file, and `complete` verifies the full stored SHA-256 before returning
 the receipt. The Drive provider limit is 5 TB and the relay accepts at most
 20,000 parts of 256 MiB.
 
+Completion downloads the full Drive body to verify its SHA-256. Large files can
+therefore take a long time to complete, and the client timeout must cover a full
+read. Google Workspace accounts can also have a daily upload quota of 750 GB per
+24 hours.
+
 The resumable session URL is stored in the durable upload session record. Any
 replica can continue the upload, but parts must arrive in order. An expired or
 aborted session cancels the Drive session. Drive file IDs remain in the durable

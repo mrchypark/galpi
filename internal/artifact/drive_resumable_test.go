@@ -2,13 +2,33 @@ package artifact
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 )
+
+func TestDriveBodyRangeUsesProviderRange(t *testing.T) {
+	objects, _, _ := newDriveTestObjects(t)
+	body := []byte("0123456789abcdef")
+	key := blobLogicalKey("alpha", blobTestHash(string(body)))
+	if _, err := objects.putBody(context.Background(), key, true, bytes.NewReader(body), int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	r, err := objects.openBodyRange(context.Background(), key, true, 4, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil || string(got) != string(body[4:9]) {
+		t.Fatalf("range=%q err=%v", got, err)
+	}
+}
 
 func TestDriveResumableBlobUpload(t *testing.T) {
 	objects, server, _ := newDriveTestObjects(t)

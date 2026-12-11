@@ -745,20 +745,14 @@ func (s driveBlobStore) openBlobRange(ctx context.Context, workspace, hash strin
 }
 
 func (s driveBlobStore) openBlobRangeVersioned(ctx context.Context, workspace, hash string, offset, length int64, _ string) (io.ReadCloser, error) {
-	r, err := s.objects.openBody(ctx, blobLogicalKey(workspace, hash), true)
+	r, err := s.objects.openBodyRange(ctx, blobLogicalKey(workspace, hash), true, offset, length)
 	if errors.Is(err, errRevisionObjectNotFound) {
 		return nil, errBlobNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	if offset > 0 {
-		if _, err := io.CopyN(io.Discard, r, offset); err != nil {
-			_ = r.Close()
-			return nil, err
-		}
-	}
-	return &limitedReadCloser{Reader: io.LimitReader(r, length), closer: r}, nil
+	return r, nil
 }
 
 func newBlobPresigner(store blobStore, cfg blobTransferConfig) (blobPresigner, error) {
