@@ -25,13 +25,15 @@ const (
 	rhizaBackupDirEnv    = "ARTIFACT_RHIZA_BACKUP_DIR"
 	rhizaObjectConfigEnv = "ARTIFACT_RHIZA_OBJECT_CONFIG"
 	rhizaModeEnv         = "ARTIFACT_RHIZA_MODE"
+	rhizaNodeIDEnv       = "ARTIFACT_RHIZA_NODE_ID"
 
 	// rhizaDefaultDir is the default durable location when ARTIFACT_RHIZA_DIR
 	// is not set.
 	rhizaDefaultDir = ".galpi/rhiza"
 
-	// rhizaNodeID is the stable identity written to local archives and pending
-	// journal entries.
+	// rhizaNodeID is the default identity written to local archives and pending
+	// journal entries. Deployments that already own an archive can override it
+	// with ARTIFACT_RHIZA_NODE_ID.
 	rhizaNodeID = "galpi-1"
 
 	// rhizaReadyTimeout bounds how long startup waits for the local engine to
@@ -104,6 +106,16 @@ func rhizaBackupDirFromEnv() (string, error) {
 		return "", fmt.Errorf("%s must name a directory when set", rhizaBackupDirEnv)
 	}
 	return backupDir, nil
+}
+
+// rhizaNodeIDFromEnv returns the archive identity for this process. A
+// deployment that keeps an existing archive supplies the identity it created
+// with; new deployments use the Galpi default.
+func rhizaNodeIDFromEnv() string {
+	if value := strings.TrimSpace(os.Getenv(rhizaNodeIDEnv)); value != "" {
+		return value
+	}
+	return rhizaNodeID
 }
 
 // openRhizaStoreWithBackup opens the local store and optionally configures a
@@ -298,7 +310,7 @@ func rhizaConfigForPaths(dir, backupDir string) (rhiza.Config, error) {
 	}
 	config := rhiza.Config{
 		Local:   true,
-		NodeID:  rhizaNodeID,
+		NodeID:  rhizaNodeIDFromEnv(),
 		DataDir: dataPath,
 	}
 	if backupDir != "" {
