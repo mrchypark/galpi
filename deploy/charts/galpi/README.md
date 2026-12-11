@@ -10,8 +10,12 @@ uses the following environment variables:
 
 - `ARTIFACT_LISTEN`
 - `ARTIFACT_RHIZA_DIR`
+- `ARTIFACT_RHIZA_NODE_ID`
 - `ARTIFACT_RHIZA_OBJECT_CONFIG`
 - `ARTIFACT_OBJECT_PREFIX`
+
+`artifact.rhizaNodeID` is optional. Set it when the deployment continues an
+archive created by another node identity. New deployments use `galpi-1`.
 
 The Rhiza object-store source must already exist. Set exactly one of
 `artifact.objectSecret` or `artifact.objectConfigMap`, plus
