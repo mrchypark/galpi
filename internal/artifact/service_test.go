@@ -83,7 +83,7 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	var first, second struct {
 		Revision string `json:"revision"`
 	}
-	request(http.MethodPut, base+"/artifacts/home", revisionTestUpload{Metadata: ArtifactWrite{Operation: "write-one:committed", Action: "knowledge:write", Actor: "galpi.user+1"}, Body: []byte("one")}, http.StatusOK, &first)
+	request(http.MethodPut, base+"/artifacts/home", revisionTestUpload{Metadata: ArtifactWrite{Operation: "write-one:committed", Action: "artifact:write", Actor: "galpi.user+1"}, Body: []byte("one")}, http.StatusOK, &first)
 	request(http.MethodPut, base+"/artifacts/home", revisionTestUpload{Metadata: ArtifactWrite{Parent: first.Revision, Operation: "write-two"}, Body: []byte("two")}, http.StatusOK, &second)
 	if len(first.Revision) != 64 || len(second.Revision) != 64 || first.Revision == second.Revision {
 		t.Fatalf("revisions=%q,%q", first.Revision, second.Revision)
@@ -104,7 +104,7 @@ func TestArtifactServiceHandlerEndToEnd(t *testing.T) {
 	if read.Revision != first.Revision || string(read.Body) != "one" {
 		t.Fatalf("first revision=%+v", read)
 	}
-	if read.Record.Operation != "write-one:committed" || read.Record.Action != "knowledge:write" || read.Record.Actor != "galpi.user+1" {
+	if read.Record.Operation != "write-one:committed" || read.Record.Action != "artifact:write" || read.Record.Actor != "galpi.user+1" {
 		t.Fatalf("first record=%+v", read.Record)
 	}
 	var secondRead revisionWireResponse

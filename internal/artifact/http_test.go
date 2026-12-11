@@ -77,13 +77,13 @@ func TestArtifactHTTPAcceptsBinaryWrite(t *testing.T) {
 		WriteArtifact: func(_ context.Context, _, _, _ string, in ArtifactWrite, reader io.Reader) (string, error) {
 			called = true
 			got, err := io.ReadAll(reader)
-			if err != nil || in.Operation != "event-1:committed" || in.Action != "knowledge:write" || in.Actor != "galpi.user+1" || !bytes.Equal(got, body) {
+			if err != nil || in.Operation != "event-1:committed" || in.Action != "artifact:write" || in.Actor != "galpi.user+1" || !bytes.Equal(got, body) {
 				t.Fatalf("write=%+v", in)
 			}
 			return strings.Repeat("a", 64), nil
 		},
 	})
-	r := newSmallRevisionRequest(t, http.MethodPut, "/api/v1/artifact/workspaces/alpha/collections/docs/artifacts/home", ArtifactWrite{Operation: "event-1:committed", Action: "knowledge:write", Actor: "galpi.user+1"}, body)
+	r := newSmallRevisionRequest(t, http.MethodPut, "/api/v1/artifact/workspaces/alpha/collections/docs/artifacts/home", ArtifactWrite{Operation: "event-1:committed", Action: "artifact:write", Actor: "galpi.user+1"}, body)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusOK || !called {
@@ -213,7 +213,7 @@ func TestArtifactHTTPKeepsReleaseRequestLimit(t *testing.T) {
 }
 
 func revisionRecordForHTTP(workspace, collection, document, operation string) revisioncontract.RevisionRecord {
-	return revisioncontract.RevisionRecord{Workspace: workspace, Product: artifactProduct(collection), Document: document, Operation: operation, Action: "knowledge:write", Actor: "galpi.user+1"}
+	return revisioncontract.RevisionRecord{Workspace: workspace, Product: artifactProduct(collection), Document: document, Operation: operation, Action: "artifact:write", Actor: "galpi.user+1"}
 }
 
 type revisionTestPart struct {

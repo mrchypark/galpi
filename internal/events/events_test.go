@@ -10,7 +10,7 @@ import (
 func TestComputeEventIDDeterministicAndSafe(t *testing.T) {
 	base := EventRecord{
 		Kind:        KindDomain,
-		EventType:   "knowledge.binding.written",
+		EventType:   "artifact.binding.written",
 		Phase:       "committed",
 		Outcome:     OutcomeCommitted,
 		OrgID:       "org-1",
