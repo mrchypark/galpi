@@ -102,10 +102,6 @@ spec:
               value: {{ printf "0.0.0.0:%d" (int .Values.artifact.port) | quote }}
             - name: ARTIFACT_RHIZA_DIR
               value: {{ .Values.artifact.rhizaDir | quote }}
-            {{- if .Values.artifact.rhizaNodeID }}
-            - name: ARTIFACT_RHIZA_NODE_ID
-              value: {{ .Values.artifact.rhizaNodeID | quote }}
-            {{- end }}
             - name: ARTIFACT_RHIZA_OBJECT_CONFIG
               value: /etc/artifact/rhiza/object-store.json
             - name: ARTIFACT_OBJECT_PREFIX
@@ -351,10 +347,6 @@ spec:
               value: {{ printf "0.0.0.0:%d" (int .Values.artifact.port) | quote }}
             - name: ARTIFACT_RHIZA_DIR
               value: {{ .Values.artifact.rhizaDir | quote }}
-            {{- if .Values.artifact.rhizaNodeID }}
-            - name: ARTIFACT_RHIZA_NODE_ID
-              value: {{ .Values.artifact.rhizaNodeID | quote }}
-            {{- end }}
             - name: ARTIFACT_RHIZA_OBJECT_CONFIG
               value: /etc/artifact/rhiza/object-store.json
             - name: ARTIFACT_OBJECT_PREFIX

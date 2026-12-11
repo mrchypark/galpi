@@ -26,7 +26,6 @@ artifact:
     interval: "1h"
     limit: 100
   rhizaDir: /data/rhiza
-  rhizaNodeID: ""
   objectConfigMap: ""
   objectSecret: ""
   objectConfigKey: object-store.json
