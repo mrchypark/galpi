@@ -116,6 +116,10 @@ func (h *blobHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ambiguous request target", http.StatusBadRequest)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, blobCapabilityPrefix) {
+		h.serveCapability(w, r)
+		return
+	}
 	tail, ok := strings.CutPrefix(r.URL.Path, blobHTTPPrefix)
 	if !ok {
 		http.NotFound(w, r)

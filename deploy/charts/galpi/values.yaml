@@ -18,6 +18,7 @@ artifact:
   blobUploadTTL: 15m
   blobDownloadURLTTL: 5m
   blobUploadGCInterval: 1h
+  blobCapabilityTTL: 1h
   blobPartSize: 0
   blobDirectTransfer: true
   durability: async

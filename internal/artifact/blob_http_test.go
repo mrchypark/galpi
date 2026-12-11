@@ -87,6 +87,20 @@ func (s *blobMemoryStore) putStagedObject(_ context.Context, key string, body io
 	return nil
 }
 
+func (s *blobMemoryStore) putStagedObjectIfAbsent(_ context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	data, err := io.ReadAll(io.LimitReader(body, size+1))
+	if err != nil || int64(len(data)) != size {
+		return false, errors.New("read staged object")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.objects[key]; ok {
+		return false, nil
+	}
+	s.objects[key] = bytes.Clone(data)
+	return true, nil
+}
+
 func (s *blobMemoryStore) maxTransferSize() int64 { return maxConfiguredBlobBytes }
 
 func (s *blobMemoryStore) openStagedObject(_ context.Context, key string) (io.ReadCloser, error) {

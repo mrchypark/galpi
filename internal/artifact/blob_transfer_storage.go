@@ -91,6 +91,32 @@ func (s *gcsRevisionObjects) putStagedObject(ctx context.Context, key string, bo
 	return w.Close()
 }
 
+func (s *gcsRevisionObjects) putStagedObjectIfAbsent(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	name, err := stagedObjectName(s.prefix, key)
+	if err != nil {
+		return false, err
+	}
+	if err := rewindRevisionStream(body, size); err != nil {
+		return false, err
+	}
+	w := s.client.Bucket(s.bucket).Object(name).If(storage.Conditions{DoesNotExist: true}).NewWriter(ctx)
+	w.ChunkSize = revisionStreamBufferSize
+	if err := copyRevisionStream(ctx, w, body); err != nil {
+		_ = w.CloseWithError(err)
+		if gcsPreconditionFailed(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := w.Close(); err != nil {
+		if gcsPreconditionFailed(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *gcsRevisionObjects) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
 	name, err := stagedObjectName(s.prefix, key)
 	if err != nil {
@@ -247,6 +273,23 @@ func (s *s3RevisionObjects) putStagedObject(ctx context.Context, key string, bod
 	}
 	_, err = s.client.PutObject(ctx, s.bucket, name, body, size, minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
 	return err
+}
+
+func (s *s3RevisionObjects) putStagedObjectIfAbsent(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	name, err := stagedObjectName(s.prefix, key)
+	if err != nil {
+		return false, err
+	}
+	if err := rewindRevisionStream(body, size); err != nil {
+		return false, err
+	}
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true}
+	opts.SetMatchETagExcept("*")
+	_, err = s.client.PutObject(ctx, s.bucket, name, body, size, opts)
+	if minio.ToErrorResponse(err).StatusCode == http.StatusPreconditionFailed {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (s *s3RevisionObjects) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -496,6 +539,22 @@ func (s *azureRevisionObjects) putStagedObject(ctx context.Context, key string, 
 	return err
 }
 
+func (s *azureRevisionObjects) putStagedObjectIfAbsent(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	name, err := stagedObjectName(s.prefix, key)
+	if err != nil {
+		return false, err
+	}
+	if err := rewindRevisionStream(body, size); err != nil {
+		return false, err
+	}
+	any := azcore.ETagAny
+	_, err = s.client.UploadStream(ctx, s.bucket, name, body, &azblob.UploadStreamOptions{BlockSize: max(size, 1<<20), Concurrency: 1, AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &any}}})
+	if azurePreconditionFailed(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *azureRevisionObjects) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
 	name, err := stagedObjectName(s.prefix, key)
 	if err != nil {
@@ -682,6 +741,14 @@ func (s driveBlobStore) putStagedObject(ctx context.Context, key string, body io
 		return errors.New("Drive staging requires an object store with transfer support")
 	}
 	return store.putStagedObject(ctx, key, body, size)
+}
+
+func (s driveBlobStore) putStagedObjectIfAbsent(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
+	store, ok := s.objects.revisionObjects.(blobStagingStore)
+	if !ok {
+		return false, errors.New("Drive staging requires an object store with transfer support")
+	}
+	return store.putStagedObjectIfAbsent(ctx, key, body, size)
 }
 
 func (s driveBlobStore) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {

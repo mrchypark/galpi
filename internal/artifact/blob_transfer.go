@@ -21,14 +21,19 @@ import (
 )
 
 const (
-	blobUploadVersion      = 1
-	blobMaxParts           = 10000
-	blobMaxDirectParts     = 1024
-	blobMaxDriveParts      = 20000
-	blobProxyPartLimit     = 256 << 20
-	blobRequestJSONLimit   = 4 << 10
-	blobCompleteJSONLimit  = 2 << 20
-	blobSingleRequestLimit = maxConfiguredBodyBytes
+	blobUploadVersion       = 1
+	blobMaxParts            = 10000
+	blobMaxDirectParts      = 1024
+	blobMaxDriveParts       = 20000
+	blobProxyPartLimit      = 256 << 20
+	blobCapabilityPrefix    = "/api/v1/blobs/capabilities/"
+	blobCapabilityJSONLimit = 8 << 10
+	driveSingleChunkSize    = 32 << 20
+	driveMaxChunkSize       = 244 << 20
+	driveMaxChunks          = 20000
+	blobRequestJSONLimit    = 4 << 10
+	blobCompleteJSONLimit   = 2 << 20
+	blobSingleRequestLimit  = maxConfiguredBodyBytes
 
 	defaultBlobUploadTTL   = 15 * time.Minute
 	defaultBlobDownloadTTL = 5 * time.Minute
@@ -52,16 +57,17 @@ var (
 )
 
 type blobTransferConfig struct {
-	UploadTTL   time.Duration
-	DownloadTTL time.Duration
-	GCInterval  time.Duration
-	PartSize    int64
-	MinPartSize int64
-	Direct      bool
+	UploadTTL     time.Duration
+	DownloadTTL   time.Duration
+	GCInterval    time.Duration
+	CapabilityTTL time.Duration
+	PartSize      int64
+	MinPartSize   int64
+	Direct        bool
 }
 
 func blobTransferConfigFromEnv() (blobTransferConfig, error) {
-	cfg := blobTransferConfig{UploadTTL: defaultBlobUploadTTL, DownloadTTL: defaultBlobDownloadTTL, GCInterval: time.Hour, Direct: true}
+	cfg := blobTransferConfig{UploadTTL: defaultBlobUploadTTL, DownloadTTL: defaultBlobDownloadTTL, GCInterval: time.Hour, CapabilityTTL: time.Hour, Direct: true}
 	if value, ok := os.LookupEnv("ARTIFACT_BLOB_UPLOAD_TTL"); ok {
 		parsed, err := time.ParseDuration(strings.TrimSpace(value))
 		if err != nil || parsed < minBlobURLTTL || parsed > maxBlobUploadTTL {
@@ -99,6 +105,13 @@ func blobTransferConfigFromEnv() (blobTransferConfig, error) {
 			return blobTransferConfig{}, errors.New("ARTIFACT_BLOB_UPLOAD_GC_INTERVAL must be a duration from 1m to 24h")
 		}
 		cfg.GCInterval = parsed
+	}
+	if value, ok := os.LookupEnv("ARTIFACT_BLOB_CAPABILITY_TTL"); ok {
+		parsed, err := time.ParseDuration(strings.TrimSpace(value))
+		if err != nil || parsed < time.Minute || parsed > 24*time.Hour {
+			return blobTransferConfig{}, errors.New("ARTIFACT_BLOB_CAPABILITY_TTL must be a duration from 1m to 24h")
+		}
+		cfg.CapabilityTTL = parsed
 	}
 	if _, err := blobS3PublicEndpoint(); err != nil {
 		return blobTransferConfig{}, err
@@ -140,6 +153,7 @@ func parseBlobPublicEndpoint(value string) (blobPublicEndpoint, error) {
 type blobTransferStore interface {
 	maxTransferSize() int64
 	putStagedObject(context.Context, string, io.ReadSeeker, int64) error
+	putStagedObjectIfAbsent(context.Context, string, io.ReadSeeker, int64) (bool, error)
 	openStagedObject(context.Context, string) (io.ReadCloser, error)
 	deleteStagedObject(context.Context, string) error
 	listStagedObjects(context.Context, string) ([]string, error)
@@ -157,6 +171,7 @@ type blobMultipartReaper interface {
 
 type blobStagingStore interface {
 	putStagedObject(context.Context, string, io.ReadSeeker, int64) error
+	putStagedObjectIfAbsent(context.Context, string, io.ReadSeeker, int64) (bool, error)
 	openStagedObject(context.Context, string) (io.ReadCloser, error)
 	deleteStagedObject(context.Context, string) error
 	listStagedObjects(context.Context, string) ([]string, error)
@@ -180,11 +195,24 @@ type blobUploadSession struct {
 	PartSize         int64     `json:"part_size"`
 	Parts            int       `json:"parts"`
 	Direct           bool      `json:"direct,omitempty"`
+	Single           bool      `json:"single,omitempty"`
 	ProviderUploadID string    `json:"provider_upload_id,omitempty"`
 	StagingKey       string    `json:"staging_key,omitempty"`
 	DriveSessionURI  string    `json:"drive_session_uri,omitempty"`
+	CapabilityKey    string    `json:"capability_key,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+type blobUploadCapability struct {
+	Version         int       `json:"version"`
+	UploadID        string    `json:"upload_id"`
+	Workspace       string    `json:"workspace"`
+	SHA256          string    `json:"sha256"`
+	Size            int64     `json:"size"`
+	ChunkSize       int64     `json:"chunk_size"`
+	DriveSessionURI string    `json:"drive_session_uri"`
+	ExpiresAt       time.Time `json:"expires_at"`
 }
 
 type blobUploadPart struct {
@@ -208,6 +236,8 @@ type blobInitResponse struct {
 	Parts     []blobUploadPart `json:"parts"`
 	Direct    bool             `json:"direct"`
 	Existing  bool             `json:"existing,omitempty"`
+	Single    bool             `json:"single,omitempty"`
+	SingleURL string           `json:"single_url,omitempty"`
 	ExpiresAt time.Time        `json:"expires_at,omitempty"`
 }
 
@@ -277,6 +307,35 @@ func newBlobUploadID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+func newBlobUploadToken() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func validBlobUploadToken(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func blobCapabilityKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "blobs/capabilities/" + hex.EncodeToString(sum[:])
+}
+
+func blobCapabilityUsedKey(token string) string {
+	return blobCapabilityKey(token) + "/used"
+}
+
 func chooseBlobPartSize(size, requested, maxPart, minPart int64, maxParts int) (int64, int, error) {
 	if size < 1 {
 		return 0, 0, errors.New("blob size must be positive")
@@ -303,6 +362,17 @@ func chooseBlobPartSize(size, requested, maxPart, minPart int64, maxParts int) (
 			requested = maxPart
 		}
 	}
+}
+
+func driveCapabilityChunkSize(size int64) int64 {
+	chunk := int64(driveSingleChunkSize)
+	for size > 0 && (size+chunk-1)/chunk > driveMaxChunks && chunk < driveMaxChunkSize {
+		chunk *= 2
+	}
+	if chunk > driveMaxChunkSize {
+		chunk = driveMaxChunkSize
+	}
+	return chunk
 }
 
 func (h *blobHTTPHandler) serveUpload(w http.ResponseWriter, r *http.Request, workspace string, rest []string) {
@@ -340,8 +410,8 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		http.Error(w, "sha256 and a positive size are required", http.StatusBadRequest)
 		return
 	}
-	if request.Mode != "" && request.Mode != "auto" && request.Mode != "direct" && request.Mode != "proxy" {
-		http.Error(w, "mode must be auto, direct, or proxy", http.StatusBadRequest)
+	if request.Mode != "" && request.Mode != "auto" && request.Mode != "direct" && request.Mode != "proxy" && request.Mode != "single" {
+		http.Error(w, "mode must be auto, direct, proxy, or single", http.StatusBadRequest)
 		return
 	}
 	if existingSize, version, err := h.transfer.statBlobVersion(r.Context(), workspace, request.SHA256); err == nil {
@@ -369,7 +439,12 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 	now := time.Now().UTC()
-	direct := h.presign != nil && request.Mode != "proxy" && request.Size <= h.presign.directMaxSize()
+	drive := isDriveTransfer(h.transfer)
+	if request.Mode == "single" && !drive {
+		http.Error(w, "single capability upload requires Google Drive", http.StatusConflict)
+		return
+	}
+	direct := request.Mode != "single" && h.presign != nil && request.Mode != "proxy" && request.Size <= h.presign.directMaxSize()
 	if request.Mode == "direct" && !direct {
 		http.Error(w, "direct transfer is not available for this blob", http.StatusConflict)
 		return
@@ -380,7 +455,6 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 	}
 	maxPart := int64(blobProxyPartLimit)
 	maxParts := blobMaxParts
-	drive := isDriveTransfer(h.transfer)
 	if direct {
 		maxPart = maxBlobPartSize
 		maxParts = blobMaxDirectParts
@@ -416,6 +490,60 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 	}
 	if !direct {
 		session.StagingKey = ""
+		if request.Mode == "single" {
+			resumer, ok := h.transfer.(driveResumableStore)
+			if !ok {
+				http.Error(w, "Drive resumable upload is unavailable", http.StatusNotImplemented)
+				return
+			}
+			session.Single = true
+			session.PartSize, session.Parts = request.Size, 1
+			capabilityTTL := h.transferConfig.CapabilityTTL
+			if capabilityTTL <= 0 {
+				capabilityTTL = time.Hour
+			}
+			session.ExpiresAt = now.Add(capabilityTTL)
+			chunkSize := driveCapabilityChunkSize(request.Size)
+			uri, err := resumer.beginDriveResumable(r.Context(), workspace, request.SHA256, request.Size, chunkSize)
+			if err != nil {
+				blobStoreError(w, err)
+				return
+			}
+			session.DriveSessionURI = uri
+			token, err := newBlobUploadToken()
+			if err != nil {
+				_ = resumer.abortDriveResumable(r.Context(), uri)
+				http.Error(w, "create upload capability", http.StatusInternalServerError)
+				return
+			}
+			session.CapabilityKey = blobCapabilityKey(token)
+			capability := blobUploadCapability{Version: 1, UploadID: id, Workspace: workspace, SHA256: request.SHA256, Size: request.Size, ChunkSize: chunkSize, DriveSessionURI: uri, ExpiresAt: session.ExpiresAt}
+			capRaw, err := json.Marshal(capability)
+			if err != nil {
+				_ = resumer.abortDriveResumable(r.Context(), uri)
+				http.Error(w, "encode upload capability", http.StatusInternalServerError)
+				return
+			}
+			sessionRaw, err := json.Marshal(session)
+			if err != nil {
+				_ = resumer.abortDriveResumable(r.Context(), uri)
+				http.Error(w, "encode blob upload", http.StatusInternalServerError)
+				return
+			}
+			if err := h.transfer.putStagedObject(r.Context(), blobUploadSessionKey(workspace, id), bytes.NewReader(sessionRaw), int64(len(sessionRaw))); err != nil {
+				_ = resumer.abortDriveResumable(r.Context(), uri)
+				blobStoreError(w, err)
+				return
+			}
+			if err := h.transfer.putStagedObject(r.Context(), blobCapabilityKey(token), bytes.NewReader(capRaw), int64(len(capRaw))); err != nil {
+				_ = resumer.abortDriveResumable(r.Context(), uri)
+				_ = h.deleteUploadSession(r.Context(), session, id)
+				blobStoreError(w, err)
+				return
+			}
+			blobWriteJSON(w, http.StatusCreated, blobInitResponse{UploadID: id, SHA256: session.SHA256, Size: session.Size, Parts: []blobUploadPart{}, Single: true, SingleURL: blobCapabilityPrefix + token, ExpiresAt: session.ExpiresAt})
+			return
+		}
 		maxPart = blobProxyPartLimit
 		if drive {
 			maxParts = blobMaxDriveParts
@@ -478,7 +606,7 @@ func (h *blobHTTPHandler) getUpload(w http.ResponseWriter, r *http.Request, work
 		blobTransferError(w, err)
 		return
 	}
-	blobWriteJSON(w, http.StatusOK, blobInitResponse{UploadID: id, SHA256: session.SHA256, Size: session.Size, PartSize: session.PartSize, Parts: []blobUploadPart{}, Direct: session.Direct, ExpiresAt: session.ExpiresAt})
+	blobWriteJSON(w, http.StatusOK, blobInitResponse{UploadID: id, SHA256: session.SHA256, Size: session.Size, PartSize: session.PartSize, Parts: []blobUploadPart{}, Direct: session.Direct, Single: session.Single, ExpiresAt: session.ExpiresAt})
 }
 
 func (h *blobHTTPHandler) abortUpload(w http.ResponseWriter, r *http.Request, workspace, id string) {
@@ -529,6 +657,10 @@ func (h *blobHTTPHandler) uploadPart(w http.ResponseWriter, r *http.Request, wor
 	session, err := h.loadUploadSession(r.Context(), workspace, id, false)
 	if err != nil {
 		blobTransferError(w, err)
+		return
+	}
+	if session.Single {
+		http.Error(w, "this upload uses a single capability request", http.StatusConflict)
 		return
 	}
 	if session.Direct {
@@ -1033,7 +1165,14 @@ func (h *blobHTTPHandler) loadUploadSession(ctx context.Context, workspace, id s
 		return nil, errors.New("blob upload session is too large")
 	}
 	var session blobUploadSession
-	if err := json.Unmarshal(raw, &session); err != nil || session.Version != blobUploadVersion || session.Workspace != workspace || !validRevisionHash(session.SHA256) || session.Size < 1 || session.Parts < 1 || session.Parts > blobMaxDriveParts || session.PartSize < 1 || session.PartSize > maxBlobPartSize {
+	if err := json.Unmarshal(raw, &session); err != nil || session.Version != blobUploadVersion || session.Workspace != workspace || !validRevisionHash(session.SHA256) || session.Size < 1 || session.Parts < 1 || session.Parts > blobMaxDriveParts || session.PartSize < 1 {
+		return nil, errors.New("blob upload session is invalid")
+	}
+	if session.Single {
+		if session.Parts != 1 || session.PartSize != session.Size || session.DriveSessionURI == "" {
+			return nil, errors.New("blob upload session is invalid")
+		}
+	} else if session.PartSize > maxBlobPartSize {
 		return nil, errors.New("blob upload session is invalid")
 	}
 	if session.Direct && session.StagingKey != blobUploadStagingKey(workspace, id) {
@@ -1062,6 +1201,11 @@ func (h *blobHTTPHandler) deleteUploadSession(ctx context.Context, session blobU
 	}
 	if err := h.transfer.deleteStagedObject(ctx, blobUploadSessionKey(session.Workspace, id)); err != nil && !errors.Is(err, errBlobNotFound) {
 		return err
+	}
+	if session.CapabilityKey != "" {
+		if err := h.deleteBlobCapabilityKey(ctx, session.CapabilityKey); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1117,6 +1261,7 @@ func (h *blobHTTPHandler) reapUploads(ctx context.Context, interval time.Duratio
 }
 
 func (h *blobHTTPHandler) reapExpiredUploads(ctx context.Context) {
+	h.reapExpiredCapabilities(ctx)
 	if reaper, ok := h.transfer.(blobMultipartReaper); ok {
 		_ = reaper.abortStaleMultipart(ctx, "blobs/staging/", time.Now().Add(-h.transferConfig.UploadTTL-blobUploadReapGrace))
 	}
@@ -1170,6 +1315,34 @@ func (h *blobHTTPHandler) reapExpiredUploads(ctx context.Context) {
 		if i := strings.Index(rest, "/parts/"); i > 0 && !sessions[rest[:i]] {
 			_ = h.transfer.deleteStagedObject(ctx, key)
 		}
+	}
+}
+
+func (h *blobHTTPHandler) reapExpiredCapabilities(ctx context.Context) {
+	keys, err := h.transfer.listStagedObjects(ctx, "blobs/capabilities/")
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, key := range keys {
+		if strings.HasSuffix(key, "/used") {
+			base := strings.TrimSuffix(key, "/used")
+			if _, err := h.transfer.openStagedObject(ctx, base); errors.Is(err, errBlobNotFound) {
+				_ = h.transfer.deleteStagedObject(ctx, key)
+			}
+			continue
+		}
+		capability, err := h.loadBlobCapabilityKey(ctx, key)
+		if err != nil {
+			continue
+		}
+		if capability.ExpiresAt.Add(blobUploadReapGrace).After(now) {
+			continue
+		}
+		if err := h.transfer.deleteStagedObject(ctx, key); err != nil && !errors.Is(err, errBlobNotFound) {
+			continue
+		}
+		_ = h.transfer.deleteStagedObject(ctx, key+"/used")
 	}
 }
 

@@ -115,6 +115,15 @@ replica can continue the upload, but parts must arrive in order. An expired or
 aborted session cancels the Drive session. Drive file IDs remain in the durable
 mapping, as with small bodies.
 
+For clients that must send one original request, use `mode: "single"` at
+`uploads/init`. Galpi returns a one-time `single_url` and a Drive resumable
+session. The client sends one PUT with the exact declared `Content-Length` to a
+dedicated capability ingress. Galpi streams the body to Drive without storing it
+on local disk or in the artifact object store. The token is consumed by the
+first attempt and expires after `ARTIFACT_BLOB_CAPABILITY_TTL`. The capability
+URL is a bearer credential and must be protected by a dedicated ingress and
+network policy.
+
 Galpi retains Drive ID mappings after body deletion. This handles lost upload
 acknowledgements and delayed file creation. Retained mappings can increase
 metadata scan cost. Do not delete a mapping or marker independently.

@@ -136,6 +136,8 @@ spec:
               value: {{ .Values.artifact.blobDownloadURLTTL | quote }}
             - name: ARTIFACT_BLOB_UPLOAD_GC_INTERVAL
               value: {{ .Values.artifact.blobUploadGCInterval | quote }}
+            - name: ARTIFACT_BLOB_CAPABILITY_TTL
+              value: {{ .Values.artifact.blobCapabilityTTL | quote }}
             {{- if .Values.artifact.blobPartSize }}
             - name: ARTIFACT_BLOB_PART_SIZE
               value: {{ printf "%.0f" (float64 .Values.artifact.blobPartSize) | quote }}
@@ -379,6 +381,8 @@ spec:
               value: {{ .Values.artifact.blobDownloadURLTTL | quote }}
             - name: ARTIFACT_BLOB_UPLOAD_GC_INTERVAL
               value: {{ .Values.artifact.blobUploadGCInterval | quote }}
+            - name: ARTIFACT_BLOB_CAPABILITY_TTL
+              value: {{ .Values.artifact.blobCapabilityTTL | quote }}
             {{- if .Values.artifact.blobPartSize }}
             - name: ARTIFACT_BLOB_PART_SIZE
               value: {{ printf "%.0f" (float64 .Values.artifact.blobPartSize) | quote }}

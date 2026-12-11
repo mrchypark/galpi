@@ -33,9 +33,9 @@ Blob bodies accept values from 1 through 5497558138880 (5 TiB); a single
 request remains limited to 1 GiB and larger blobs use upload sessions.
 `artifact.blobS3PublicEndpoint` sets the browser-reachable S3 origin used for
 signed URLs. `artifact.blobUploadTTL`, `artifact.blobDownloadURLTTL`,
-`artifact.blobUploadGCInterval`, `artifact.blobPartSize`, and
-`artifact.blobDirectTransfer` control the transfer session defaults and expired
-upload sweep.
+`artifact.blobUploadGCInterval`, `artifact.blobCapabilityTTL`,
+`artifact.blobPartSize`, and `artifact.blobDirectTransfer` control the transfer
+session defaults, one-time upload capability lifetime, and expired upload sweep.
 
 ## Optional Google Drive bodies
 

@@ -95,6 +95,18 @@ storing and reassembling proxy parts in object storage. Drive accepts files up
 to 5 TB; Galpi applies the 5 TB provider limit and allows up to 20,000 parts of
 at most 256 MiB.
 
+Drive also supports a one-time single-request capability. Send
+`{"sha256":"...","size":N,"mode":"single"}` to `uploads/init`. The response
+contains `single: true` and a relative `single_url`. The client sends one `PUT`
+with that exact `Content-Length` to `single_url`
+(`/api/v1/blobs/capabilities/{token}`). Galpi consumes the capability,
+streams the request body to the Drive resumable session in bounded chunks, and
+returns `201 Created` only after the SHA-256 and size match. The capability is
+one-time; a failed or interrupted attempt needs a new `init`. A dedicated
+ingress should route only the capability path to Galpi. Treat the capability
+URL as a bearer credential, keep it out of shared logs, and do not expose it on
+the public API ingress.
+
 Browsers that upload or download directly need bucket CORS rules for `PUT`,
 `GET`, and `HEAD`, including the `ETag` response header. For S3-compatible
 gateways, expose `ETag` with `Access-Control-Expose-Headers: ETag` so multipart
@@ -104,7 +116,9 @@ completion can send part ETags back to Galpi.
 to `24h` (default `15m`). `ARTIFACT_BLOB_DOWNLOAD_URL_TTL` sets the download URL
 lifetime from `1m` to `1h` (default `5m`). `ARTIFACT_BLOB_PART_SIZE` sets the
 default part size from 1 MiB to 5 GiB. `ARTIFACT_BLOB_DIRECT_TRANSFER=false`
-disables signed URLs and forces gateway parts. `ARTIFACT_BLOB_UPLOAD_GC_INTERVAL`
+disables signed URLs and forces gateway parts. `ARTIFACT_BLOB_CAPABILITY_TTL`
+sets the one-time single-upload capability lifetime from `1m` to `24h` (default
+`1h`). `ARTIFACT_BLOB_UPLOAD_GC_INTERVAL`
 sets the expired upload sweep interval from `1m` to `24h` (default `1h`). Upload
 sessions and proxy parts are stored under the artifact prefix so any replica
 can continue them. Aborted sessions remove their parts. An abandoned session

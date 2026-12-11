@@ -29,6 +29,7 @@
         "blobUploadTTL": {"type": "string", "minLength": 1},
         "blobDownloadURLTTL": {"type": "string", "minLength": 1},
         "blobUploadGCInterval": {"type": "string", "minLength": 1},
+        "blobCapabilityTTL": {"type": "string", "minLength": 1},
         "blobPartSize": {"type": "integer", "minimum": 0, "maximum": 5368709120},
         "blobDirectTransfer": {"type": "boolean"},
         "durability": {"enum": ["async", "before-ack"]},
