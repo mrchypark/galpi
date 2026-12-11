@@ -41,7 +41,7 @@ func rewindRevisionStream(body io.ReadSeeker, size int64) error {
 }
 
 func validateRevisionObjectStream(body io.ReadSeeker, size, limit int64) error {
-	if size > revisionStreamHardLimit || (limit > 0 && size > limit) {
+	if (limit > 0 && size > limit) || (limit == 0 && size > revisionStreamHardLimit) {
 		return errors.New("revision object stream exceeds size limit")
 	}
 	return rewindRevisionStream(body, size)

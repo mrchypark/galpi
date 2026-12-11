@@ -82,13 +82,18 @@ signing function. Azure direct URLs require an account key. Without those
 credentials, `auto` mode uses gateway part uploads. GCS signed uploads include
 `ifGenerationMatch=0` so a signed PUT cannot replace an existing blob.
 
-Direct S3 sessions use at most 1,024 parts. The proxy fallback uses parts of at
-most 256 MiB and at most 10,000 parts, so its maximum object size is about
-2.44 TiB. Objects above that need an available direct S3 path or a larger part
-contract.
+Direct S3 sessions use at most 1,024 parts. The generic proxy fallback uses
+parts of at most 256 MiB and at most 10,000 parts, so its maximum object size is
+about 2.44 TiB. The Drive resumable relay is the exception: it allows up to
+20,000 parts and a 5 TB provider limit. Other objects above 2.44 TiB need an
+available direct S3 path or a larger part contract.
 
-Google Drive body storage uses the gateway part fallback and accepts blobs up
-to 1 GiB. Files above that limit need an S3, GCS, or Azure body store.
+Google Drive body storage uses the gateway part fallback and does not expose
+direct signed URLs. For uploads above 256 MiB, Galpi starts a Drive resumable
+upload session and forwards each gateway part to that session. This avoids
+storing and reassembling proxy parts in object storage. Drive accepts files up
+to 5 TB; Galpi applies the 5 TB provider limit and allows up to 20,000 parts of
+at most 256 MiB.
 
 Browsers that upload or download directly need bucket CORS rules for `PUT`,
 `GET`, and `HEAD`, including the `ETag` response header. For S3-compatible

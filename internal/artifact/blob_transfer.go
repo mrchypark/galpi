@@ -24,6 +24,7 @@ const (
 	blobUploadVersion      = 1
 	blobMaxParts           = 10000
 	blobMaxDirectParts     = 1024
+	blobMaxDriveParts      = 20000
 	blobProxyPartLimit     = 256 << 20
 	blobRequestJSONLimit   = 4 << 10
 	blobCompleteJSONLimit  = 2 << 20
@@ -154,6 +155,23 @@ type blobMultipartReaper interface {
 	abortStaleMultipart(context.Context, string, time.Time) error
 }
 
+type blobStagingStore interface {
+	putStagedObject(context.Context, string, io.ReadSeeker, int64) error
+	openStagedObject(context.Context, string) (io.ReadCloser, error)
+	deleteStagedObject(context.Context, string) error
+	listStagedObjects(context.Context, string) ([]string, error)
+}
+
+type driveResumableStore interface {
+	beginDriveResumable(context.Context, string, string, int64, int64) (string, error)
+	uploadDriveResumablePart(context.Context, string, int64, int64, int64, io.ReadSeeker) error
+	abortDriveResumable(context.Context, string) error
+}
+
+type blobFinalDeleter interface {
+	deleteFinalBlob(context.Context, string, string) error
+}
+
 type blobUploadSession struct {
 	Version          int       `json:"version"`
 	Workspace        string    `json:"workspace"`
@@ -164,6 +182,7 @@ type blobUploadSession struct {
 	Direct           bool      `json:"direct,omitempty"`
 	ProviderUploadID string    `json:"provider_upload_id,omitempty"`
 	StagingKey       string    `json:"staging_key,omitempty"`
+	DriveSessionURI  string    `json:"drive_session_uri,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	ExpiresAt        time.Time `json:"expires_at"`
 }
@@ -361,6 +380,7 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 	}
 	maxPart := int64(blobProxyPartLimit)
 	maxParts := blobMaxParts
+	drive := isDriveTransfer(h.transfer)
 	if direct {
 		maxPart = maxBlobPartSize
 		maxParts = blobMaxDirectParts
@@ -397,7 +417,10 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 	if !direct {
 		session.StagingKey = ""
 		maxPart = blobProxyPartLimit
-		partSize, count, err = chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart, blobMaxParts)
+		if drive {
+			maxParts = blobMaxDriveParts
+		}
+		partSize, count, err = chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart, maxParts)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 			return
@@ -406,6 +429,19 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 		parts = make([]blobUploadPart, 0, count)
 		for number := 1; number <= count; number++ {
 			parts = append(parts, blobUploadPart{Number: number, URL: "..."})
+		}
+		if drive {
+			resumer, ok := h.transfer.(driveResumableStore)
+			if !ok {
+				http.Error(w, "Drive resumable upload is unavailable", http.StatusNotImplemented)
+				return
+			}
+			uri, err := resumer.beginDriveResumable(r.Context(), workspace, request.SHA256, request.Size, partSize)
+			if err != nil {
+				blobStoreError(w, err)
+				return
+			}
+			session.DriveSessionURI = uri
 		}
 	}
 	raw, err := json.Marshal(session)
@@ -416,6 +452,10 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 	if err := h.transfer.putStagedObject(r.Context(), blobUploadSessionKey(workspace, id), bytes.NewReader(raw), int64(len(raw))); err != nil {
 		if direct {
 			_ = h.presign.abortDirect(r.Context(), session)
+		} else if session.DriveSessionURI != "" {
+			if resumer, ok := h.transfer.(driveResumableStore); ok {
+				_ = resumer.abortDriveResumable(r.Context(), session.DriveSessionURI)
+			}
 		}
 		blobStoreError(w, err)
 		return
@@ -447,7 +487,23 @@ func (h *blobHTTPHandler) abortUpload(w http.ResponseWriter, r *http.Request, wo
 		blobTransferError(w, err)
 		return
 	}
-	if session.Direct {
+	if session.DriveSessionURI != "" {
+		resumer, ok := h.transfer.(driveResumableStore)
+		if !ok {
+			http.Error(w, "Drive resumable upload is unavailable", http.StatusNotImplemented)
+			return
+		}
+		if err := resumer.abortDriveResumable(r.Context(), session.DriveSessionURI); err != nil {
+			blobTransferError(w, err)
+			return
+		}
+		if _, err := h.transfer.statBlob(r.Context(), workspace, session.SHA256); err == nil {
+			if err := h.deleteFinalBlob(r.Context(), workspace, session.SHA256); err != nil {
+				blobTransferError(w, err)
+				return
+			}
+		}
+	} else if session.Direct {
 		if h.presign == nil {
 			http.Error(w, "direct transfer is not configured", http.StatusConflict)
 			return
@@ -525,7 +581,18 @@ func (h *blobHTTPHandler) uploadPart(w http.ResponseWriter, r *http.Request, wor
 		http.Error(w, "stage blob part", http.StatusInternalServerError)
 		return
 	}
-	if err := h.transfer.putStagedObject(r.Context(), blobUploadPartKey(workspace, id, number), file, written); err != nil {
+	if session.DriveSessionURI != "" {
+		resumer, ok := h.transfer.(driveResumableStore)
+		if !ok {
+			http.Error(w, "Drive resumable upload is unavailable", http.StatusNotImplemented)
+			return
+		}
+		offset := int64(number-1) * session.PartSize
+		if err := resumer.uploadDriveResumablePart(r.Context(), session.DriveSessionURI, offset, written, session.Size, file); err != nil {
+			blobTransferError(w, err)
+			return
+		}
+	} else if err := h.transfer.putStagedObject(r.Context(), blobUploadPartKey(workspace, id, number), file, written); err != nil {
 		blobStoreError(w, err)
 		return
 	}
@@ -555,7 +622,26 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	created, verified := true, false
-	if session.Direct {
+	if session.DriveSessionURI != "" {
+		size, _, err := h.transfer.statBlobVersion(r.Context(), workspace, session.SHA256)
+		if err != nil {
+			if errors.Is(err, errBlobNotFound) {
+				http.Error(w, "blob upload is incomplete", http.StatusConflict)
+				return
+			}
+			blobStoreError(w, err)
+			return
+		}
+		if size != session.Size {
+			http.Error(w, "blob upload size does not match", http.StatusConflict)
+			return
+		}
+		if err := verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size); err != nil {
+			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+			return
+		}
+		created, verified = true, true
+	} else if session.Direct {
 		if h.presign == nil {
 			http.Error(w, "direct transfer is not configured", http.StatusConflict)
 			return
@@ -653,7 +739,7 @@ func (h *blobHTTPHandler) completeProxyUpload(ctx context.Context, session blobU
 		return false, err
 	}
 	if created && hex.EncodeToString(digest.Sum(nil)) != session.SHA256 {
-		_ = h.transfer.deleteStagedObject(ctx, blobLogicalKey(session.Workspace, session.SHA256))
+		_ = h.deleteFinalBlob(ctx, session.Workspace, session.SHA256)
 		return false, errBlobDigestMismatch
 	}
 	return created, nil
@@ -666,6 +752,13 @@ func isDriveTransfer(store blobTransferStore) bool {
 	default:
 		return false
 	}
+}
+
+func (h *blobHTTPHandler) deleteFinalBlob(ctx context.Context, workspace, hash string) error {
+	if deleter, ok := h.transfer.(blobFinalDeleter); ok {
+		return deleter.deleteFinalBlob(ctx, workspace, hash)
+	}
+	return h.transfer.deleteStagedObject(ctx, blobLogicalKey(workspace, hash))
 }
 
 func (h *blobHTTPHandler) verifyStagedObject(ctx context.Context, key, hash string, size int64) error {
@@ -940,7 +1033,7 @@ func (h *blobHTTPHandler) loadUploadSession(ctx context.Context, workspace, id s
 		return nil, errors.New("blob upload session is too large")
 	}
 	var session blobUploadSession
-	if err := json.Unmarshal(raw, &session); err != nil || session.Version != blobUploadVersion || session.Workspace != workspace || !validRevisionHash(session.SHA256) || session.Size < 1 || session.Parts < 1 || session.Parts > blobMaxParts || session.PartSize < 1 || session.PartSize > maxBlobPartSize {
+	if err := json.Unmarshal(raw, &session); err != nil || session.Version != blobUploadVersion || session.Workspace != workspace || !validRevisionHash(session.SHA256) || session.Size < 1 || session.Parts < 1 || session.Parts > blobMaxDriveParts || session.PartSize < 1 || session.PartSize > maxBlobPartSize {
 		return nil, errors.New("blob upload session is invalid")
 	}
 	if session.Direct && session.StagingKey != blobUploadStagingKey(workspace, id) {
@@ -962,7 +1055,7 @@ func (h *blobHTTPHandler) deleteUploadSession(ctx context.Context, session blobU
 				return err
 			}
 		}
-	} else {
+	} else if session.DriveSessionURI == "" {
 		if err := h.deleteProxyParts(ctx, session, id); err != nil {
 			return err
 		}
@@ -1051,6 +1144,15 @@ func (h *blobHTTPHandler) reapExpiredUploads(ctx context.Context) {
 		}
 		session, err := h.loadUploadSession(ctx, parts[0], parts[1], true)
 		if err != nil || session.ExpiresAt.Add(blobUploadReapGrace).After(now) {
+			continue
+		}
+		if session.DriveSessionURI != "" {
+			if resumer, ok := h.transfer.(driveResumableStore); ok {
+				if err := resumer.abortDriveResumable(ctx, session.DriveSessionURI); err != nil {
+					continue
+				}
+			}
+			_ = h.deleteUploadSession(ctx, *session, parts[1])
 			continue
 		}
 		if session.Direct && h.presign != nil {

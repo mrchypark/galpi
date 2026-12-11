@@ -68,7 +68,11 @@ func stripStagedPrefix(prefix, name string) string {
 func (s *gcsRevisionObjects) maxTransferSize() int64   { return maxConfiguredBlobBytes }
 func (s *s3RevisionObjects) maxTransferSize() int64    { return maxConfiguredBlobBytes }
 func (s *azureRevisionObjects) maxTransferSize() int64 { return maxConfiguredBlobBytes }
-func (s driveBlobStore) maxTransferSize() int64        { return maxConfiguredBodyBytes }
+func (s driveBlobStore) maxTransferSize() int64        { return maxDriveFileBytes }
+
+func (s driveBlobStore) deleteFinalBlob(ctx context.Context, workspace, hash string) error {
+	return s.objects.deleteBody(ctx, blobLogicalKey(workspace, hash), true)
+}
 
 func (s *gcsRevisionObjects) putStagedObject(ctx context.Context, key string, body io.ReadSeeker, size int64) error {
 	name, err := stagedObjectName(s.prefix, key)
@@ -673,7 +677,7 @@ func blobHashFromLogicalKey(key string) string {
 }
 
 func (s driveBlobStore) putStagedObject(ctx context.Context, key string, body io.ReadSeeker, size int64) error {
-	store, ok := s.objects.revisionObjects.(blobTransferStore)
+	store, ok := s.objects.revisionObjects.(blobStagingStore)
 	if !ok {
 		return errors.New("Drive staging requires an object store with transfer support")
 	}
@@ -681,7 +685,7 @@ func (s driveBlobStore) putStagedObject(ctx context.Context, key string, body io
 }
 
 func (s driveBlobStore) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
-	store, ok := s.objects.revisionObjects.(blobTransferStore)
+	store, ok := s.objects.revisionObjects.(blobStagingStore)
 	if !ok {
 		return nil, errors.New("Drive staging requires an object store with transfer support")
 	}
@@ -689,7 +693,7 @@ func (s driveBlobStore) openStagedObject(ctx context.Context, key string) (io.Re
 }
 
 func (s driveBlobStore) deleteStagedObject(ctx context.Context, key string) error {
-	store, ok := s.objects.revisionObjects.(blobTransferStore)
+	store, ok := s.objects.revisionObjects.(blobStagingStore)
 	if !ok {
 		return errors.New("Drive staging requires an object store with transfer support")
 	}
@@ -697,7 +701,7 @@ func (s driveBlobStore) deleteStagedObject(ctx context.Context, key string) erro
 }
 
 func (s driveBlobStore) listStagedObjects(ctx context.Context, prefix string) ([]string, error) {
-	store, ok := s.objects.revisionObjects.(blobTransferStore)
+	store, ok := s.objects.revisionObjects.(blobStagingStore)
 	if !ok {
 		return nil, errors.New("Drive staging requires an object store with transfer support")
 	}
@@ -705,15 +709,15 @@ func (s driveBlobStore) listStagedObjects(ctx context.Context, prefix string) ([
 }
 
 func (s driveBlobStore) putFinalObject(ctx context.Context, key string, body io.ReadSeeker, size int64) (bool, error) {
-	if size > maxConfiguredBodyBytes {
-		return false, errors.New("Drive blob transfers are limited to 1 GiB")
+	if size > maxDriveFileBytes {
+		return false, errors.New("Drive blob transfers are limited to 5 TB")
 	}
 	if _, err := s.statBlob(ctx, blobWorkspaceFromLogicalKey(key), blobHashFromLogicalKey(key)); err == nil {
 		return false, nil
 	} else if !errors.Is(err, errBlobNotFound) {
 		return false, err
 	}
-	return s.objects.putBody(ctx, key, true, body, size)
+	return s.objects.putBodyLimited(ctx, key, true, body, size, maxDriveFileBytes)
 }
 
 func (s driveBlobStore) publishStagedObject(context.Context, string, string, int64) (bool, error) {
@@ -726,14 +730,14 @@ func (s driveBlobStore) statBlob(ctx context.Context, workspace, hash string) (i
 }
 
 func (s driveBlobStore) statBlobVersion(ctx context.Context, workspace, hash string) (int64, string, error) {
-	m, err := s.objects.loadMapping(ctx, blobLogicalKey(workspace, hash), true)
+	size, err := s.objects.statBody(ctx, blobLogicalKey(workspace, hash), true)
 	if errors.Is(err, errRevisionObjectNotFound) {
 		return 0, "", errBlobNotFound
 	}
 	if err != nil {
 		return 0, "", err
 	}
-	return m.Size, "", nil
+	return size, "", nil
 }
 
 func (s driveBlobStore) openBlobRange(ctx context.Context, workspace, hash string, offset, length int64) (io.ReadCloser, error) {

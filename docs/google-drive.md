@@ -94,6 +94,22 @@ The configured OAuth connection must be able to create, read, and delete files
 in the selected folder. Do not edit, move, convert, trash, or delete Galpi files
 through the Drive UI or another application.
 
+## Large blob resumable relay
+
+Blob uploads up to 256 MiB can arrive through the normal single request path.
+For larger blobs, Galpi creates a Google Drive resumable upload session and
+returns parts that point back to Galpi. Each part is forwarded to the same
+Drive session, in order, at its part offset. Galpi does not store those parts
+in the artifact object store or reassemble them later. The final part finalizes
+the Drive file, and `complete` verifies the full stored SHA-256 before returning
+the receipt. The Drive provider limit is 5 TB and the relay accepts at most
+20,000 parts of 256 MiB.
+
+The resumable session URL is stored in the durable upload session record. Any
+replica can continue the upload, but parts must arrive in order. An expired or
+aborted session cancels the Drive session. Drive file IDs remain in the durable
+mapping, as with small bodies.
+
 Galpi retains Drive ID mappings after body deletion. This handles lost upload
 acknowledgements and delayed file creation. Retained mappings can increase
 metadata scan cost. Do not delete a mapping or marker independently.
@@ -149,6 +165,7 @@ checks both revision bodies, release rollback, and operation retries.
 ```sh
 go test ./...
 go test -race ./internal/artifact -run '^TestDrive' -count=1
+go test ./internal/artifact -run '^TestDriveResumableBlobUpload$' -count=1
 ./scripts/rhiza-cloud-contract.sh
 sh deploy/charts/galpi/tests/drive-render.sh
 ```

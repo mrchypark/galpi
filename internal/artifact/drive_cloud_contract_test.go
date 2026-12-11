@@ -87,7 +87,7 @@ func TestDriveBodiesCloudContract(t *testing.T) {
 			if err := bindRevisionBodyBackend(ctx, bindingStore, []byte(`{"provider":"native"}`)); err == nil {
 				t.Fatal("accepted a native binding after Drive binding")
 			}
-			objects, err := newDriveRevisionObjects(control, "drive-contract", "folder-1", "account-1", fake.service(t))
+			objects, err := newDriveRevisionObjects(control, "drive-contract", "folder-1", "account-1", fake.service(t), fake.server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,7 +163,7 @@ func TestDriveBodiesCloudContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer restoredIndex.Close()
-			fresh, err := newDriveRevisionObjects(control, "drive-contract", "folder-1", "account-1", fake.service(t))
+			fresh, err := newDriveRevisionObjects(control, "drive-contract", "folder-1", "account-1", fake.service(t), fake.server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}
