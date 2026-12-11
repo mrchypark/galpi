@@ -631,18 +631,22 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *blobHTTPHandler) completeProxyUpload(ctx context.Context, session blobUploadSession, id string) (bool, error) {
-	digest := sha256.New()
-	reader := &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
-	if _, err := io.Copy(digest, reader); err != nil {
+	// Drive's putBody hashes the full body before its upload. Skip the outer
+	// preflight pass there; other stores need it to avoid writing bad bytes.
+	if !isDriveTransfer(h.transfer) {
+		digest := sha256.New()
+		reader := &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
+		if _, err := io.Copy(digest, reader); err != nil {
+			_ = reader.Close()
+			return false, err
+		}
 		_ = reader.Close()
-		return false, err
+		if hex.EncodeToString(digest.Sum(nil)) != session.SHA256 {
+			return false, errBlobDigestMismatch
+		}
 	}
-	_ = reader.Close()
-	if hex.EncodeToString(digest.Sum(nil)) != session.SHA256 {
-		return false, errBlobDigestMismatch
-	}
-	reader = &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
-	digest = sha256.New()
+	reader := &blobPartSequenceReader{ctx: ctx, store: h.transfer, workspace: session.Workspace, id: id, parts: session.Parts, size: session.Size, partSize: session.PartSize}
+	digest := sha256.New()
 	created, err := h.transfer.putFinalObject(ctx, blobLogicalKey(session.Workspace, session.SHA256), &hashingReadSeeker{rs: reader, hash: digest}, session.Size)
 	_ = reader.Close()
 	if err != nil {
@@ -653,6 +657,15 @@ func (h *blobHTTPHandler) completeProxyUpload(ctx context.Context, session blobU
 		return false, errBlobDigestMismatch
 	}
 	return created, nil
+}
+
+func isDriveTransfer(store blobTransferStore) bool {
+	switch store.(type) {
+	case driveBlobStore, *driveBlobStore:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *blobHTTPHandler) verifyStagedObject(ctx context.Context, key, hash string, size int64) error {
