@@ -1,5 +1,5 @@
 # Build from the module root with BuildKit.
-FROM --platform=$BUILDPLATFORM docker.io/library/golang@sha256:2cd7e1ebf475c6208122d2b9cefc638d98fcc8dfd8554c8872c9dd0c21f4ac61 AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 WORKDIR /src
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local \
