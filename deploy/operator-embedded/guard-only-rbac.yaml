@@ -2,6 +2,9 @@
 # Replace every galpi namespace, galpi-sql Service name, and image/secret
 # reference with the installed values. Apply in addition to the base RBAC
 # installed by the Rhiza operator chart or Kustomize overlay.
+# The operator watches only its release namespace. Keep the release,
+# RhizaCluster, profile Secret, and Service in the same namespace, or adapt
+# the watch configuration and these ServiceAccount subjects together.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

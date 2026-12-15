@@ -20,6 +20,7 @@ import (
 
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
+	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
 	"github.com/mrchypark/rhiza/pkg/operator"
 )
@@ -90,11 +91,43 @@ func (r managedRhizaRuntime) Query(ctx context.Context, req rhiza.QueryRequest) 
 	return r.app.Query(ctx, req)
 }
 
-// ResolveExecute maps the managed Host's retained request observation onto the
-// direct-mode resolution shape. The managed observation does not report a
-// durability barrier, so durability stays unknown and callers fail closed.
+// ResolveExecute uses the managed Host's retained-original recovery, which
+// verifies the stored original with the configured durability barrier. A plain
+// RequestStatus observation lacks that barrier and stays fail-closed.
 func (r managedRhizaRuntime) ResolveExecute(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error) {
-	status, err := r.app.RequestStatus(ctx, rhiza.RequestStatusRequest{Kind: "sql", RequestID: req.RequestID})
+	selector := rhiza.RequestStatusRequest{Kind: "sql", RequestID: req.RequestID}
+	if recoverer, ok := r.app.(interface {
+		RecoverRequest(context.Context, network.RequestStatusRequest) (managedsql.RecoveryResult, error)
+	}); ok {
+		result, err := recoverer.RecoverRequest(ctx, selector)
+		if err == nil {
+			if result.SQL == nil || result.SQL.MutationReceipt.Slot == 0 {
+				return rhiza.ResolveExecuteResult{
+					State:      network.ResolveExecuteUnknownOrExpired,
+					Durability: network.ResolveExecuteDurabilityUnknown,
+				}, nil
+			}
+			receipt := result.SQL.MutationReceipt
+			return rhiza.ResolveExecuteResult{
+				State:      network.ResolveExecuteRetained,
+				Receipt:    &receipt,
+				Statements: result.SQL.Statements,
+				Durability: network.ResolveExecuteDurabilityConfirmed,
+			}, nil
+		}
+		// RecoverRequest rejects a missing or expired original. Confirm that
+		// with the local observation before classifying; barrier, quorum, and
+		// admission failures stay errors so callers remain fail-closed.
+		status, statusErr := r.app.RequestStatus(ctx, selector)
+		if statusErr == nil && (status.State == "unknown_or_expired" || status.Receipt == nil) {
+			return rhiza.ResolveExecuteResult{
+				State:      network.ResolveExecuteUnknownOrExpired,
+				Durability: network.ResolveExecuteDurabilityUnknown,
+			}, nil
+		}
+		return rhiza.ResolveExecuteResult{}, err
+	}
+	status, err := r.app.RequestStatus(ctx, selector)
 	if err != nil {
 		return rhiza.ResolveExecuteResult{}, err
 	}

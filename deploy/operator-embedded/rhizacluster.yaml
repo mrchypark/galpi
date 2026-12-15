@@ -13,8 +13,10 @@ spec:
     name: galpi-runtime
     key: runtime.json
   replicas: 3
-  # "A" and "B" enable automatic guard recovery; "OFF" is manual only.
-  automaticRecovery: "A"
+  # "OFF" is manual-only. "A" and "B" enable automatic recovery: operator-to-
+  # Pod network isolation or a broken /recovery/probe path can permanently seal
+  # a healthy source quorum after failureGraceSeconds.
+  automaticRecovery: "OFF"
   deletionPolicy: Orphan
   workload:
     podTemplate:

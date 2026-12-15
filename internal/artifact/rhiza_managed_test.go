@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
 	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
@@ -262,5 +263,131 @@ func TestManagedContentConfigAndPrefixValidation(t *testing.T) {
 	}
 	if err := validateArtifactRuntimeConfig(cfg, ""); err == nil {
 		t.Fatal("empty content prefix was accepted")
+	}
+}
+
+type managedRecoveryStubApp struct {
+	managedruntime.App
+	recoverFn func(context.Context, network.RequestStatusRequest) (managedsql.RecoveryResult, error)
+	statusFn  func(context.Context, network.RequestStatusRequest) (network.RequestStatusResponse, error)
+}
+
+func (a *managedRecoveryStubApp) RecoverRequest(ctx context.Context, selector network.RequestStatusRequest) (managedsql.RecoveryResult, error) {
+	if a.recoverFn == nil {
+		return managedsql.RecoveryResult{}, errors.New("unexpected RecoverRequest call")
+	}
+	return a.recoverFn(ctx, selector)
+}
+
+func (a *managedRecoveryStubApp) RequestStatus(ctx context.Context, selector network.RequestStatusRequest) (network.RequestStatusResponse, error) {
+	if a.statusFn == nil {
+		return network.RequestStatusResponse{}, errors.New("unexpected RequestStatus call")
+	}
+	return a.statusFn(ctx, selector)
+}
+
+type managedStatusOnlyApp struct {
+	managedruntime.App
+	statusFn func(context.Context, network.RequestStatusRequest) (network.RequestStatusResponse, error)
+}
+
+func (a *managedStatusOnlyApp) RequestStatus(ctx context.Context, selector network.RequestStatusRequest) (network.RequestStatusResponse, error) {
+	return a.statusFn(ctx, selector)
+}
+
+func TestManagedResolveExecute(t *testing.T) {
+	request := rhiza.ExecuteRequest{RequestID: "revision-abc"}
+	confirmedReceipt := rhiza.MutationReceipt{Slot: 7, Status: rhiza.MutationCommitted}
+
+	t.Run("recover confirms durable retained receipt", func(t *testing.T) {
+		app := &managedRecoveryStubApp{
+			recoverFn: func(_ context.Context, selector network.RequestStatusRequest) (managedsql.RecoveryResult, error) {
+				if selector.Kind != "sql" || selector.RequestID != request.RequestID {
+					t.Fatalf("selector=%+v", selector)
+				}
+				return managedsql.RecoveryResult{
+					Kind:      "sql",
+					RequestID: []byte(request.RequestID),
+					SQL:       &managedsql.ExecuteResponse{MutationReceipt: confirmedReceipt},
+				}, nil
+			},
+		}
+		result, err := (managedRhizaRuntime{app: app}).ResolveExecute(context.Background(), request)
+		if err != nil || result.State != network.ResolveExecuteRetained ||
+			result.Durability != network.ResolveExecuteDurabilityConfirmed ||
+			result.Receipt == nil || *result.Receipt != confirmedReceipt {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if !(&rhizaStore{durability: rhiza.ObjectStoreDurabilityBeforeAck}).usableResolution(result) {
+			t.Fatal("confirmed managed resolution was rejected by usableResolution")
+		}
+	})
+
+	t.Run("missing original is unknown or expired", func(t *testing.T) {
+		app := &managedRecoveryStubApp{
+			recoverFn: func(context.Context, network.RequestStatusRequest) (managedsql.RecoveryResult, error) {
+				return managedsql.RecoveryResult{}, errors.New("request original is unknown or expired")
+			},
+			statusFn: func(context.Context, network.RequestStatusRequest) (network.RequestStatusResponse, error) {
+				return network.RequestStatusResponse{State: "unknown_or_expired"}, nil
+			},
+		}
+		result, err := (managedRhizaRuntime{app: app}).ResolveExecute(context.Background(), request)
+		if err != nil || result.State != network.ResolveExecuteUnknownOrExpired {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+	})
+
+	t.Run("barrier failure stays an error", func(t *testing.T) {
+		app := &managedRecoveryStubApp{
+			recoverFn: func(context.Context, network.RequestStatusRequest) (managedsql.RecoveryResult, error) {
+				return managedsql.RecoveryResult{}, errors.New("original SQL result is not durably confirmed")
+			},
+			statusFn: func(context.Context, network.RequestStatusRequest) (network.RequestStatusResponse, error) {
+				receipt := confirmedReceipt
+				return network.RequestStatusResponse{State: string(rhiza.MutationCommitted), Receipt: &receipt}, nil
+			},
+		}
+		if _, err := (managedRhizaRuntime{app: app}).ResolveExecute(context.Background(), request); err == nil {
+			t.Fatal("barrier failure was not propagated")
+		}
+	})
+
+	t.Run("recover with no receipt is unknown or expired", func(t *testing.T) {
+		app := &managedRecoveryStubApp{
+			recoverFn: func(context.Context, network.RequestStatusRequest) (managedsql.RecoveryResult, error) {
+				return managedsql.RecoveryResult{Kind: "sql", RequestID: []byte(request.RequestID)}, nil
+			},
+		}
+		result, err := (managedRhizaRuntime{app: app}).ResolveExecute(context.Background(), request)
+		if err != nil || result.State != network.ResolveExecuteUnknownOrExpired {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+	})
+
+	t.Run("status only fallback stays fail closed", func(t *testing.T) {
+		receipt := confirmedReceipt
+		app := &managedStatusOnlyApp{statusFn: func(context.Context, network.RequestStatusRequest) (network.RequestStatusResponse, error) {
+			return network.RequestStatusResponse{State: string(rhiza.MutationCommitted), Receipt: &receipt}, nil
+		}}
+		result, err := (managedRhizaRuntime{app: app}).ResolveExecute(context.Background(), request)
+		if err != nil || result.State != network.ResolveExecuteRetained ||
+			result.Durability != network.ResolveExecuteDurabilityUnknown {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if (&rhizaStore{durability: rhiza.ObjectStoreDurabilityBeforeAck}).usableResolution(result) {
+			t.Fatal("unconfirmed status observation was accepted")
+		}
+	})
+}
+
+func TestPeerRecoveryUnavailableInManagedMode(t *testing.T) {
+	index := &revisionStore{index: &rhizaStore{managed: true, reconfiguration: true}}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/peers/retired-peer/recover", strings.NewReader(`{"writer_fenced":true}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	peerRecoveryHTTPHandler(index).ServeHTTP(response, request)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "managed by the Rhiza operator") {
+		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
 	}
 }

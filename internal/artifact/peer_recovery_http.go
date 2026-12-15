@@ -40,6 +40,10 @@ func peerRecoveryHTTPHandler(index *revisionStore) http.Handler {
 			http.Error(w, "peer recovery requires cluster mode", http.StatusConflict)
 			return
 		}
+		if index.index.managed {
+			http.Error(w, "peer recovery is managed by the Rhiza operator", http.StatusConflict)
+			return
+		}
 		if !index.index.reconfiguration {
 			http.Error(w, "peer recovery requires Rhiza reconfiguration support", http.StatusConflict)
 			return
