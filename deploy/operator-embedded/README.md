@@ -87,7 +87,12 @@ narrowing when GuardOnly recovery will create `rhiza-dr-*` targets.
    `failureGraceSeconds`. Enable automatic modes only after validating the
    probe path.
 4. Create the independent Service with the CR's actual UID. Keep the Service
-   and its UID for the life of the cluster.
+   and its UID for the life of the cluster. This manifest is one-time
+   bootstrap state: the guard controller owns `spec.selector` during
+   recovery. Do not continuously reconcile `spec.selector` from this file.
+   If GitOps or automation applies the directory, exclude that field after
+   initialization or remove the manifest after cutover. A later apply of the
+   bootstrap selector can redirect traffic back to a sealed source.
 
    ```sh
    uid=$(kubectl -n galpi get rhizacluster galpi -o jsonpath='{.metadata.uid}')
@@ -116,14 +121,16 @@ uid=$(kubectl -n galpi get rhizacluster galpi -o jsonpath='{.metadata.uid}')
 test -n "$uid" || exit 1
 kubectl -n galpi annotate svc galpi-sql \
   "rhiza.mrchypark.dev/recover-source-uid=$uid" --overwrite
-kubectl -n galpi get svc galpi-sql \
-  -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/recover-source-uid}{"\n"}'
+got=$(kubectl -n galpi get svc galpi-sql \
+  -o jsonpath='{.metadata.annotations.rhiza\.mrchypark\.dev/recover-source-uid}')
+test "$got" = "$uid" || { echo "recovery annotation mismatch"; exit 1; }
 ```
 
 Automatic modes `"A"` and `"B"` start after sustained failure to verify
 quorum for `GuardOnly.Policy.failureGraceSeconds`. They can also trigger when
 the operator is network-isolated from healthy voters. A restrictive
-NetworkPolicy on `/recovery/probe` can therefore cause an irreversible seal.
+network policy that blocks operator-to-Pod TCP traffic to the application
+HTTP port can therefore cause an irreversible seal.
 
 ### After recovery starts
 
@@ -135,7 +142,9 @@ NetworkPolicy on `/recovery/probe` can therefore cause an irreversible seal.
   reconcile.
 - Verify the Service selector points to the replacement CR UID and generation
   `0`, application readback through `galpi-sql` returns the pre-recovery
-  data, and direct writes to the sealed source are rejected.
+  data, and direct writes to the sealed source are rejected. Reapply your
+  managed configuration and confirm the selector still points to the
+  replacement rather than the sealed source.
 - If the Service is lost after sealing, recreate it under the same name with
   the original source selector and recovery annotation. The controller
   resumes only the original verified seal and reserved target:

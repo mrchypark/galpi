@@ -1,6 +1,8 @@
 # Replace <cluster-uid> with the RhizaCluster metadata.uid.
-# Keep this Service and its UID for the life of the cluster; the guard
-# controller updates its selector during recovery.
+# This file is one-time bootstrap state. Keep the Service and its UID for the
+# life of the cluster; the guard controller changes spec.selector during
+# recovery. Do not continuously reconcile spec.selector from this manifest, or
+# a later apply redirects traffic back to a sealed source.
 apiVersion: v1
 kind: Service
 metadata:
