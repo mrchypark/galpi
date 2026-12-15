@@ -1,0 +1,36 @@
+# Embedded Galpi cluster managed by the Rhiza operator.
+# Replace the image with the same digest used in GuardOnly.WriterImage.
+apiVersion: rhiza.mrchypark.dev/v1alpha2
+kind: RhizaCluster
+metadata:
+  name: galpi
+  namespace: galpi
+spec:
+  logicalID: galpi
+  genesisIntent: Create
+  applicationProtocol: rhiza-managed-request-append-only/v1
+  runtimeProfileRef:
+    name: galpi-runtime
+    key: runtime.json
+  replicas: 3
+  # "OFF" is manual-only. "A" and "B" enable automatic recovery: operator-to-
+  # Pod network isolation or a broken /recovery/probe path can permanently seal
+  # a healthy source quorum after failureGraceSeconds.
+  automaticRecovery: "OFF"
+  deletionPolicy: Orphan
+  workload:
+    podTemplate:
+      spec:
+        containers:
+          - name: galpi
+            image: <galpi-repository>@sha256:<galpi-image-digest>
+            ports:
+              - {name: http, containerPort: 8081, protocol: TCP}
+              - {name: peer-quic, containerPort: 9000, protocol: UDP}
+            env:
+              - {name: ARTIFACT_LISTEN, value: "0.0.0.0:8081"}
+              - {name: ARTIFACT_OBJECT_PREFIX, value: "content/"}
+            readinessProbe:
+              httpGet: {path: /readyz, port: 8081}
+              initialDelaySeconds: 5
+              periodSeconds: 5

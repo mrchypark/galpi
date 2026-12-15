@@ -313,7 +313,7 @@ func (s *artifactReleaseStore) executeConfirmed(ctx context.Context, pending pen
 		existing, readErr := s.objects.Get(ctx, artifactReleasePendingKind+"/"+key)
 		if readErr == nil && !bytes.Equal(existing, data) {
 			var other pendingArtifactRelease
-			if json.Unmarshal(existing, &other) == nil {
+			if decodePendingJSON(existing, &other) == nil {
 				other.NodeID = pending.NodeID
 				if reflect.DeepEqual(other, pending) {
 					return rhiza.ExecuteResponse{}, errors.New("artifact release operation is in progress on another voter")

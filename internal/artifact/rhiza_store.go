@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,10 @@ import (
 	"time"
 
 	"github.com/mrchypark/rhiza"
+	"github.com/mrchypark/rhiza/pkg/managedruntime"
+	"github.com/mrchypark/rhiza/pkg/managedsql"
 	"github.com/mrchypark/rhiza/pkg/network"
+	"github.com/mrchypark/rhiza/pkg/operator"
 )
 
 const (
@@ -37,14 +41,124 @@ const (
 	// rhizaReadyTimeout bounds how long startup waits for the local engine to
 	// report readiness.
 	rhizaReadyTimeout = 30 * time.Second
+
+	// managedRhizaReadyTimeout bounds startup while the operator admits a new
+	// voter and catches it up with the existing quorum.
+	managedRhizaReadyTimeout = 5 * time.Minute
 )
+
+// rhizaRuntime is the subset of Rhiza used by the artifact service. Direct
+// embedded modes wrap *rhiza.DB; operator-managed pods wrap the in-process
+// managedruntime.App.
+type rhizaRuntime interface {
+	Ready(ctx context.Context) error
+	Migrate(ctx context.Context, migrations []rhiza.Migration) error
+	Execute(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error)
+	Query(ctx context.Context, req rhiza.QueryRequest) (rhiza.QueryResponse, error)
+	ResolveExecute(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
+	MembershipStatus() (rhiza.MembershipStatus, error)
+	Close() error
+}
+
+type directRhizaRuntime struct {
+	*rhiza.DB
+}
+
+func (r directRhizaRuntime) Ready(ctx context.Context) error {
+	if !r.DB.Ready() {
+		return errors.New("rhiza is not ready")
+	}
+	return ctx.Err()
+}
+
+type managedRhizaRuntime struct {
+	app managedruntime.App
+}
+
+func (r managedRhizaRuntime) Ready(ctx context.Context) error {
+	return r.app.Ready(ctx)
+}
+
+func (r managedRhizaRuntime) Migrate(ctx context.Context, migrations []rhiza.Migration) error {
+	return r.app.Migrate(ctx, migrations)
+}
+
+func (r managedRhizaRuntime) Execute(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ExecuteResponse, error) {
+	return r.app.Execute(ctx, req)
+}
+
+func (r managedRhizaRuntime) Query(ctx context.Context, req rhiza.QueryRequest) (rhiza.QueryResponse, error) {
+	return r.app.Query(ctx, req)
+}
+
+// ResolveExecute uses the managed Host's retained-original recovery, which
+// verifies the stored original with the configured durability barrier. A plain
+// RequestStatus observation lacks that barrier and stays fail-closed.
+func (r managedRhizaRuntime) ResolveExecute(ctx context.Context, req rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error) {
+	selector := rhiza.RequestStatusRequest{Kind: "sql", RequestID: req.RequestID}
+	if recoverer, ok := r.app.(interface {
+		RecoverRequest(context.Context, network.RequestStatusRequest) (managedsql.RecoveryResult, error)
+	}); ok {
+		result, err := recoverer.RecoverRequest(ctx, selector)
+		if err == nil {
+			if result.SQL == nil || result.SQL.MutationReceipt.Slot == 0 {
+				return rhiza.ResolveExecuteResult{
+					State:      network.ResolveExecuteUnknownOrExpired,
+					Durability: network.ResolveExecuteDurabilityUnknown,
+				}, nil
+			}
+			receipt := result.SQL.MutationReceipt
+			return rhiza.ResolveExecuteResult{
+				State:      network.ResolveExecuteRetained,
+				Receipt:    &receipt,
+				Statements: result.SQL.Statements,
+				Durability: network.ResolveExecuteDurabilityConfirmed,
+			}, nil
+		}
+		// RecoverRequest rejects a missing or expired original. Confirm that
+		// with the local observation before classifying; barrier, quorum, and
+		// admission failures stay errors so callers remain fail-closed.
+		status, statusErr := r.app.RequestStatus(ctx, selector)
+		if statusErr == nil && (status.State == "unknown_or_expired" || status.Receipt == nil) {
+			return rhiza.ResolveExecuteResult{
+				State:      network.ResolveExecuteUnknownOrExpired,
+				Durability: network.ResolveExecuteDurabilityUnknown,
+			}, nil
+		}
+		return rhiza.ResolveExecuteResult{}, err
+	}
+	status, err := r.app.RequestStatus(ctx, selector)
+	if err != nil {
+		return rhiza.ResolveExecuteResult{}, err
+	}
+	if status.State == "unknown_or_expired" || status.Receipt == nil {
+		return rhiza.ResolveExecuteResult{
+			State:      network.ResolveExecuteUnknownOrExpired,
+			Durability: network.ResolveExecuteDurabilityUnknown,
+		}, nil
+	}
+	return rhiza.ResolveExecuteResult{
+		State:      network.ResolveExecuteRetained,
+		Receipt:    status.Receipt,
+		Durability: network.ResolveExecuteDurabilityUnknown,
+	}, nil
+}
+
+func (r managedRhizaRuntime) MembershipStatus() (rhiza.MembershipStatus, error) {
+	return rhiza.MembershipStatus{}, errors.New("membership is managed by the Rhiza operator")
+}
+
+func (r managedRhizaRuntime) Close() error {
+	return r.app.Close()
+}
 
 // rhizaStore is the artifact store backed by an embedded Rhiza node.
 type rhizaStore struct {
-	db                      *rhiza.DB
+	db                      rhizaRuntime
 	dir                     string
 	nodeID                  string
 	local                   bool
+	managed                 bool
 	reconfiguration         bool
 	durability              rhiza.ObjectStoreDurability
 	journalFenceMu          sync.Mutex
@@ -77,8 +191,8 @@ func (s *rhizaStore) CheckQuorum(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return errors.New("rhiza store is not open")
 	}
-	if !s.db.Ready() {
-		return rhiza.ErrNotReady
+	if err := s.db.Ready(ctx); err != nil {
+		return errors.Join(rhiza.ErrNotReady, err)
 	}
 	_, err := s.db.Query(ctx, rhiza.QueryRequest{
 		SQL:         "SELECT 1",
@@ -138,7 +252,7 @@ func openRhizaConfiguredWithMigrations(ctx context.Context, config rhiza.Config,
 		nodeID = rhizaNodeID
 	}
 	store := &rhizaStore{
-		db:              db,
+		db:              directRhizaRuntime{db},
 		dir:             config.DataDir,
 		nodeID:          nodeID,
 		local:           config.Local,
@@ -156,6 +270,144 @@ func openRhizaConfiguredWithMigrations(ctx context.Context, config rhiza.Config,
 		}
 	}
 	return store, nil
+}
+
+var (
+	managedRhizaIdentityEnv = []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"}
+	directOnlyRhizaEnv      = []string{
+		"ARTIFACT_RHIZA_DIR", "ARTIFACT_RHIZA_BACKUP_DIR", "ARTIFACT_RHIZA_OBJECT_CONFIG", "ARTIFACT_RHIZA_MODE",
+		"RHIZA_LOCAL", "RHIZA_CLUSTER_ID", "RHIZA_NODE_ID", "RHIZA_CLUSTER_MEMBERS", "RHIZA_DATA_DIR",
+		"RHIZA_PEER_ADDR", "RHIZA_LEARNER", "RHIZA_PEER_TOKEN", "RHIZA_PEER_TOKENS", "RHIZA_ADMIN_TOKEN",
+	}
+)
+
+// resolveManagedRhizaMode reports whether this process must open the
+// operator-managed runtime. It fails closed on invalid modes, partial operator
+// identity, or direct settings mixed with managed mode.
+func resolveManagedRhizaMode() (bool, error) {
+	mode := strings.TrimSpace(os.Getenv("RHIZA_APP_MODE"))
+	switch mode {
+	case "", "managed", "direct":
+	default:
+		return false, errors.New("RHIZA_APP_MODE must be managed or direct")
+	}
+	operatorMarker := false
+	for _, key := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_GENERATION_GUARD"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			operatorMarker = true
+			break
+		}
+	}
+	managed := mode == "managed" || (mode == "" && operatorMarker)
+	if !managed {
+		if operatorMarker {
+			return false, errors.New("direct Rhiza mode conflicts with operator-managed identity")
+		}
+		return false, nil
+	}
+	var missing []string
+	for _, key := range managedRhizaIdentityEnv {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return false, fmt.Errorf("managed Rhiza identity is incomplete: %s", strings.Join(missing, ", "))
+	}
+	var conflicts []string
+	for _, key := range directOnlyRhizaEnv {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			conflicts = append(conflicts, key)
+		}
+	}
+	if len(conflicts) > 0 {
+		return false, fmt.Errorf("managed Rhiza mode conflicts with direct settings: %s", strings.Join(conflicts, ", "))
+	}
+	return true, nil
+}
+
+// openManagedRhizaStore opens the operator-managed in-process runtime and waits
+// until this voter may serve requests. Artifact migrations are applied by the
+// caller after this wait completes.
+func openManagedRhizaStore(ctx context.Context) (*rhizaStore, operator.V1Alpha2RuntimeProfile, error) {
+	profile, err := readManagedRuntimeProfile()
+	if err != nil {
+		return nil, operator.V1Alpha2RuntimeProfile{}, err
+	}
+	app, err := managedruntime.OpenAppFromEnvironment(ctx)
+	if err != nil {
+		return nil, operator.V1Alpha2RuntimeProfile{}, fmt.Errorf("open managed rhiza: %w", err)
+	}
+	durability := profile.Storage.ObjStoreDurability
+	if durability == "" {
+		durability = rhiza.ObjectStoreDurabilityBeforeAck
+	}
+	store := &rhizaStore{
+		db:              managedRhizaRuntime{app: app},
+		dir:             profile.Storage.DataDir,
+		nodeID:          strings.TrimSpace(os.Getenv("POD_NAME")),
+		local:           false,
+		managed:         true,
+		durability:      durability,
+		reconfiguration: profile.Storage.EnableReconfiguration,
+	}
+	return store, profile, nil
+}
+
+// guardProbeHandler exposes the operator's authenticated recovery probe on the
+// application's own HTTP listener for embedded GuardOnly deployments.
+func (s *rhizaStore) guardProbeHandler(next http.Handler) http.Handler {
+	if s == nil || !s.managed {
+		return next
+	}
+	runtime, ok := s.db.(managedRhizaRuntime)
+	if !ok {
+		return next
+	}
+	return managedruntime.WithGuardProbe(next, runtime.app)
+}
+
+func readManagedRuntimeProfile() (operator.V1Alpha2RuntimeProfile, error) {
+	file, err := os.Open(operator.V1Alpha2ManagedRuntimeProfilePath)
+	if err != nil {
+		return operator.V1Alpha2RuntimeProfile{}, errors.New("managed runtime profile is unavailable")
+	}
+	defer file.Close()
+	profile, err := operator.DecodeV1Alpha2RuntimeProfile(file)
+	if err != nil {
+		return operator.V1Alpha2RuntimeProfile{}, errors.New("managed runtime profile is invalid")
+	}
+	return profile, nil
+}
+
+// managedContentConfig reuses the operator-profile object store for artifact
+// bodies and control records. The artifact object prefix stays separate from
+// the Rhiza metadata prefix.
+func managedContentConfig(profile operator.V1Alpha2RuntimeProfile) rhiza.Config {
+	storage := profile.Storage
+	return rhiza.Config{
+		Local:                          true,
+		DataDir:                        storage.DataDir,
+		ObjStoreProvider:               storage.ObjStoreProvider,
+		ObjStoreEndpoint:               storage.ObjStoreEndpoint,
+		ObjStoreBucket:                 storage.ObjStoreBucket,
+		ObjStorePrefix:                 storage.ObjStorePrefix,
+		ObjStoreRegion:                 storage.ObjStoreRegion,
+		ObjStoreInsecure:               storage.ObjStoreInsecure,
+		ObjStoreRetries:                storage.ObjStoreRetries,
+		ObjStoreAccessKey:              storage.ObjStoreAccessKey,
+		ObjStoreSecretKey:              storage.ObjStoreSecretKey,
+		ObjStoreSessionToken:           storage.ObjStoreSessionToken,
+		ObjStoreServiceAccount:         storage.ObjStoreServiceAccount,
+		ObjStoreAzureTenantID:          storage.ObjStoreAzureTenantID,
+		ObjStoreAzureClientID:          storage.ObjStoreAzureClientID,
+		ObjStoreAzureClientSecret:      storage.ObjStoreAzureClientSecret,
+		ObjStoreAzureStorageAccount:    storage.ObjStoreAzureStorageAccount,
+		ObjStoreAzureStorageAccountKey: storage.ObjStoreAzureStorageAccountKey,
+		ObjStoreAzureConnectionString:  storage.ObjStoreAzureConnectionString,
+		ObjStoreAzureUserAssignedID:    storage.ObjStoreAzureUserAssignedID,
+		ObjStoreDurability:             storage.ObjStoreDurability,
+	}
 }
 
 func applyRhizaObjectConfigFile(config *rhiza.Config, path string) error {
@@ -416,9 +668,13 @@ func rhizaDataDir() string {
 
 // waitReady waits until the local engine reports readiness.
 func (s *rhizaStore) waitReady(ctx context.Context) error {
-	deadline := time.Now().Add(rhizaReadyTimeout)
+	timeout := rhizaReadyTimeout
+	if s.managed {
+		timeout = managedRhizaReadyTimeout
+	}
+	deadline := time.Now().Add(timeout)
 	for {
-		if s.db.Ready() {
+		if err := s.db.Ready(ctx); err == nil {
 			if s.local {
 				return nil
 			}

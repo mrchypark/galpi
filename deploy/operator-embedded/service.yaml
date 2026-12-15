@@ -1,0 +1,16 @@
+# Replace <cluster-uid> with the RhizaCluster metadata.uid.
+# This file is one-time bootstrap state. Keep the Service and its UID for the
+# life of the cluster; the guard controller changes spec.selector during
+# recovery. Do not continuously reconcile spec.selector from this manifest, or
+# a later apply redirects traffic back to a sealed source.
+apiVersion: v1
+kind: Service
+metadata:
+  name: galpi-sql
+  namespace: galpi
+spec:
+  selector:
+    rhiza.mrchypark.dev/cluster-uid: "<cluster-uid>"
+    rhiza.mrchypark.dev/generation: "0"
+  ports:
+    - {name: http, port: 8081, targetPort: 8081}

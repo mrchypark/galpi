@@ -183,7 +183,7 @@ func (s *revisionStore) recoverFlight(ctx context.Context, flight *revisionFligh
 		return err
 	}
 	var durablePending pendingRevision
-	if len(durable) > 64<<10 || json.Unmarshal(durable, &durablePending) != nil || string(durable) != string(expected) {
+	if len(durable) > 64<<10 || decodePendingJSON(durable, &durablePending) != nil || string(durable) != string(expected) {
 		return errors.New("durable pending revision is missing or mismatched")
 	}
 	if err := s.recoverItem(ctx, *flight.pending); err != nil {

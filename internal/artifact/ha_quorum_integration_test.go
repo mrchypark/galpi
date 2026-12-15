@@ -92,7 +92,7 @@ func TestArtifactRevisionHAQuorumIntegration(t *testing.T) {
 		t.Fatalf("active peer recovery status=%d", status)
 	}
 	var retired pendingRevision
-	if err := json.Unmarshal(historicalGenerationPending, &retired); err != nil {
+	if err := decodePendingJSON(historicalGenerationPending, &retired); err != nil {
 		t.Fatal(err)
 	}
 	retired.NodeID = "retired-peer"

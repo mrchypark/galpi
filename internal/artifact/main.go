@@ -30,6 +30,13 @@ func Main() {
 
 // Run opens the durable Rhiza and object backends before it starts HTTP serving.
 func Run(ctx context.Context) error {
+	managed, err := resolveManagedRhizaMode()
+	if err != nil {
+		return err
+	}
+	if managed {
+		return runManaged(ctx)
+	}
 	cfg, prefix, err := revisionRuntimeConfig()
 	if err != nil {
 		return err
@@ -51,6 +58,31 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 		return err
 	}
 	defer store.Close()
+	return runArtifactService(ctx, started, store, cfg, objectPrefix)
+}
+
+// runManaged opens the operator-managed in-process Rhiza runtime. The operator
+// supplies metadata storage, membership and identity; artifact bodies and
+// control records reuse that object store under ARTIFACT_OBJECT_PREFIX.
+func runManaged(ctx context.Context) error {
+	started := time.Now()
+	store, profile, err := openManagedRhizaStore(ctx)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	cfg := managedContentConfig(profile)
+	if cfg.ObjStoreDurability == "" {
+		cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
+	}
+	objectPrefix := strings.Trim(os.Getenv("ARTIFACT_OBJECT_PREFIX"), "/")
+	if err := validateArtifactRuntimeConfig(cfg, objectPrefix); err != nil {
+		return err
+	}
+	return runArtifactService(ctx, started, store, cfg, objectPrefix)
+}
+
+func runArtifactService(ctx context.Context, started time.Time, store *rhizaStore, cfg rhiza.Config, objectPrefix string) error {
 	var index *revisionStore
 	var releases *artifactReleaseStore
 	var closer io.Closer
@@ -70,7 +102,7 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 	if err := store.migrate(ctx); err != nil {
 		return err
 	}
-	index, closer, err = newSharedRevisionStore(ctx, store, cfg, objectPrefix)
+	index, closer, err := newSharedRevisionStore(ctx, store, cfg, objectPrefix)
 	if err != nil {
 		return err
 	}
@@ -88,8 +120,13 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 	api.Handle("/api/v1/maintenance/peers/", peerRecoveryHTTPHandler(index))
 	api.Handle("/", handler)
 	handler = api
-	if err := artifactReady(ctx, store, index, releases); err != nil {
-		return err
+	handler = store.guardProbeHandler(handler)
+	// Managed Pods become voters asynchronously. Their readiness probe reports
+	// the real state; direct modes keep the fail-fast startup check.
+	if !store.managed {
+		if err := artifactReady(ctx, store, index, releases); err != nil {
+			return err
+		}
 	}
 	gcInterval, configured := os.LookupEnv("ARTIFACT_GC_INTERVAL")
 	if !configured {
@@ -186,7 +223,7 @@ func artifactRuntimeHandlerWithMetrics(next http.Handler, store *rhizaStore, ind
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if store == nil || store.db == nil || !store.db.Ready() {
+		if store == nil || store.db == nil || store.db.Ready(r.Context()) != nil {
 			http.Error(w, "Rhiza is not ready", http.StatusServiceUnavailable)
 			return
 		}
@@ -208,8 +245,11 @@ func artifactRuntimeHandlerWithMetrics(next http.Handler, store *rhizaStore, ind
 }
 
 func artifactReady(ctx context.Context, store *rhizaStore, index *revisionStore, releases *artifactReleaseStore) error {
-	if store == nil || store.db == nil || !store.db.Ready() {
+	if store == nil || store.db == nil {
 		return errors.New("Rhiza is not ready")
+	}
+	if err := store.db.Ready(ctx); err != nil {
+		return fmt.Errorf("Rhiza is not ready: %w", err)
 	}
 	if !store.local {
 		if err := store.CheckQuorum(ctx); err != nil {
