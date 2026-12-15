@@ -92,7 +92,9 @@ the metadata counts were read successfully.
 
 ### Rhiza v0.38 storage and operator-managed deployments
 
-Rhiza v0.38.0 uses a breaking storage format. Existing local data directories,
+Rhiza v0.38.0 uses a breaking storage format. Compatibility with later Rhiza
+releases must be re-validated because CRDs, RBAC, and guard semantics can
+change. Existing local data directories,
 WALs, and archive prefixes cannot be upgraded in place. Use fresh
 `ARTIFACT_RHIZA_DIR` and Rhiza archive prefix values, or export data logically
 with the previous Galpi release first.

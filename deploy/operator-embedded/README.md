@@ -1,9 +1,10 @@
 # Operator-managed embedded Galpi
 
 This directory contains example manifests for running Galpi as an embedded
-application inside the Rhiza operator's managed HA cluster (Rhiza v0.38.0 or
-later), including embedded GuardOnly recovery. The Galpi Helm chart in
-`deploy/charts/galpi` deploys direct local or cluster mode and does not
+application inside the Rhiza operator's managed HA cluster (Rhiza v0.38.0),
+including embedded GuardOnly recovery. Later Rhiza releases can change CRDs,
+RBAC, or guard semantics and must be re-validated before use. The Galpi Helm
+chart in `deploy/charts/galpi` deploys direct local or cluster mode and does not
 install this topology.
 
 ## Storage version requirement
@@ -16,13 +17,23 @@ logically with the old binary before starting a fresh v0.38 deployment.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.38.0 or later, installed in the same namespace
+- Rhiza operator and CRDs v0.38.0, installed in the same namespace
   as the `RhizaCluster` (the examples use `galpi`). The Rhiza operator chart
-  watches only its release namespace:
+  watches only its release namespace. The v0.38.0 chart renders
+  `repository:tag` and has no digest value, so render it and pin the operator
+  image to a digest before applying:
 
   ```sh
-  helm install rhiza <rhiza-operator-chart> -n galpi --create-namespace --wait
+  helm template rhiza <rhiza-operator-chart> -n galpi --include-crds |
+    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.38.0|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
+    kubectl apply --server-side -f -
+  kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
+  kubectl -n galpi get deploy rhiza-operator \
+    -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
   ```
+
+  The final image reference must contain `@sha256:`. Do not use the chart's
+  mutable tag with the operator's privileged RBAC.
 
   Multi-namespace installs need their own watch configuration and RBAC in each
   target namespace, and `guard-only-rbac.yaml` subjects must name the
@@ -30,11 +41,29 @@ logically with the old binary before starting a fresh v0.38 deployment.
   CR, profile Secret, and Service in one namespace.
 - An S3, GCS, or Azure object store that supports conditional HEAD updates.
 - Galpi and Rhiza operator images pinned by digest.
-- A dedicated namespace and a network policy that allows
-  `/recovery/probe` on the application HTTP port only from operator Pods.
-  The probe sends the admin bearer over cluster HTTP.
+- A dedicated namespace and a network policy that restricts the Galpi HTTP
+  port to operator Pods and approved application clients. Standard Kubernetes
+  NetworkPolicy filters L3/L4 only and cannot restrict `/recovery/probe` by
+  HTTP path. The probe requires the admin bearer and returns 403 without it.
+  Use an L7 proxy or policy when path-level isolation is required; the probe
+  sends the admin bearer over cluster HTTP.
 - The base operator RBAC from the Rhiza Helm chart or Kustomize overlay.
   `guard-only-rbac.yaml` is the namespace-local supplement.
+
+### Least privilege and namespace scope
+
+The base `rhiza-managed-host` Role from the Rhiza chart grants get/update on
+all `rhizaclusters` and `rhizaclusters/status`, plus pod get/list and
+workload get, in the operator namespace. Galpi's supplemental RBAC does not
+change that.
+
+GuardOnly creates replacement targets named `rhiza-dr-*`. The managed-host
+account needs access to those generated names, and RBAC `resourceNames`
+cannot match a prefix. Run one guarded Galpi cluster per dedicated namespace.
+For a non-GuardOnly embedded deployment with one known cluster name, you may
+replace the base host Role after chart installation and restrict both
+RhizaCluster rules with `resourceNames: [galpi]`. Do not apply that
+narrowing when GuardOnly recovery will create `rhiza-dr-*` targets.
 
 ## Install
 

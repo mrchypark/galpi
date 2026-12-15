@@ -90,7 +90,8 @@ topology.
 
 Rhiza v0.38 storage is not compatible with earlier data directories, WALs, or
 archive prefixes. Use fresh storage for a v0.38 deployment, or export data
-logically with the previous release first.
+logically with the previous release first. Later Rhiza releases require
+re-validation of the chart against their CRD, RBAC, and guard contracts.
 
 Set `rhiza.cluster.enabled` to create a three-voter StatefulSet. Cluster mode
 has an isolated three-node Floci S3 test, but crash recovery, migration, and
