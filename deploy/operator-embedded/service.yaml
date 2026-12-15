@@ -1,0 +1,15 @@
+# Replace <cluster-uid> with the RhizaCluster metadata.uid.
+# Keep this Service and its UID for the life of the cluster; the guard
+# controller updates its selector during recovery.
+apiVersion: v1
+kind: Service
+metadata:
+  name: galpi-sql
+  namespace: galpi
+spec:
+  selector:
+    rhiza.mrchypark.dev/cluster-uid: "<cluster-uid>"
+    rhiza.mrchypark.dev/generation: "0"
+  ports:
+    - {name: http, port: 8081, targetPort: 8081}
+

@@ -1,0 +1,32 @@
+{
+  "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
+  "InitImage": "<rhiza-operator-repository>@sha256:<rhiza-operator-image-digest>",
+  "PeerPort": 9000,
+  "EvidenceFormat": "rhiza-managed-request-append-only/v1",
+  "ProfileSecretName": "galpi-runtime",
+  "EmbeddedRuntime": true,
+  "GuardOnly": {
+    "Version": "before-ack-guard-v1",
+    "WriterImage": "<galpi-repository>@sha256:<galpi-image-digest>",
+    "Service": "galpi-sql",
+    "Policy": {
+      "failureGraceSeconds": 60,
+      "cooldownSeconds": 600,
+      "maxRecoveriesPerDay": 1
+    }
+  },
+  "Storage": {
+    "enable_reconfiguration": true,
+    "admin_token": "<random-bearer-token>",
+    "objstore_provider": "s3",
+    "objstore_endpoint": "<s3-host:port>",
+    "objstore_bucket": "<existing-bucket>",
+    "objstore_prefix": "<fresh-guard-prefix>",
+    "objstore_region": "<region>",
+    "objstore_insecure": false,
+    "objstore_access_key": "<access-key>",
+    "objstore_secret_key": "<secret-key>",
+    "objstore_durability": "before-ack"
+  }
+}
+

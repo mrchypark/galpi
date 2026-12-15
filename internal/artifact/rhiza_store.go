@@ -239,20 +239,58 @@ func openRhizaConfiguredWithMigrations(ctx context.Context, config rhiza.Config,
 	return store, nil
 }
 
-// managedRhizaMode reports whether the Rhiza operator injected a managed Pod
-// identity. Existing local and cluster deployments keep their direct settings.
-func managedRhizaMode() bool {
-	switch strings.TrimSpace(os.Getenv("RHIZA_APP_MODE")) {
-	case "managed":
-		return true
-	case "direct":
-		return false
+var (
+	managedRhizaIdentityEnv = []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "POD_NAME", "POD_UID", "POD_NAMESPACE"}
+	directOnlyRhizaEnv      = []string{
+		"ARTIFACT_RHIZA_DIR", "ARTIFACT_RHIZA_BACKUP_DIR", "ARTIFACT_RHIZA_OBJECT_CONFIG", "ARTIFACT_RHIZA_MODE",
+		"RHIZA_LOCAL", "RHIZA_CLUSTER_ID", "RHIZA_NODE_ID", "RHIZA_CLUSTER_MEMBERS", "RHIZA_DATA_DIR",
+		"RHIZA_PEER_ADDR", "RHIZA_LEARNER", "RHIZA_PEER_TOKEN", "RHIZA_PEER_TOKENS", "RHIZA_ADMIN_TOKEN",
 	}
-	return strings.TrimSpace(os.Getenv("RHIZA_CLUSTER_NAME")) != "" &&
-		strings.TrimSpace(os.Getenv("RHIZA_CLUSTER_UID")) != "" &&
-		strings.TrimSpace(os.Getenv("POD_UID")) != "" &&
-		strings.TrimSpace(os.Getenv("POD_NAME")) != "" &&
-		strings.TrimSpace(os.Getenv("POD_NAMESPACE")) != ""
+)
+
+// resolveManagedRhizaMode reports whether this process must open the
+// operator-managed runtime. It fails closed on invalid modes, partial operator
+// identity, or direct settings mixed with managed mode.
+func resolveManagedRhizaMode() (bool, error) {
+	mode := strings.TrimSpace(os.Getenv("RHIZA_APP_MODE"))
+	switch mode {
+	case "", "managed", "direct":
+	default:
+		return false, errors.New("RHIZA_APP_MODE must be managed or direct")
+	}
+	operatorMarker := false
+	for _, key := range []string{"RHIZA_CLUSTER_NAME", "RHIZA_CLUSTER_UID", "RHIZA_GENERATION_GUARD"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			operatorMarker = true
+			break
+		}
+	}
+	managed := mode == "managed" || (mode == "" && operatorMarker)
+	if !managed {
+		if operatorMarker {
+			return false, errors.New("direct Rhiza mode conflicts with operator-managed identity")
+		}
+		return false, nil
+	}
+	var missing []string
+	for _, key := range managedRhizaIdentityEnv {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return false, fmt.Errorf("managed Rhiza identity is incomplete: %s", strings.Join(missing, ", "))
+	}
+	var conflicts []string
+	for _, key := range directOnlyRhizaEnv {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			conflicts = append(conflicts, key)
+		}
+	}
+	if len(conflicts) > 0 {
+		return false, fmt.Errorf("managed Rhiza mode conflicts with direct settings: %s", strings.Join(conflicts, ", "))
+	}
+	return true, nil
 }
 
 // openManagedRhizaStore opens the operator-managed in-process runtime and waits

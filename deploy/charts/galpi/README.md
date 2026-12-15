@@ -83,6 +83,15 @@ denies API ingress. This requires a network plugin that enforces NetworkPolicy.
 
 ## Rhiza cluster infrastructure
 
+This chart deploys direct local or cluster mode with its own PVCs. It does not
+deploy the operator-managed embedded runtime or embedded GuardOnly recovery;
+use [`deploy/operator-embedded`](../../operator-embedded/README.md) for that
+topology.
+
+Rhiza v0.38 storage is not compatible with earlier data directories, WALs, or
+archive prefixes. Use fresh storage for a v0.38 deployment, or export data
+logically with the previous release first.
+
 Set `rhiza.cluster.enabled` to create a three-voter StatefulSet. Cluster mode
 has an isolated three-node Floci S3 test, but crash recovery, migration, and
 production-cloud failover still need verification. The single-node Deployment

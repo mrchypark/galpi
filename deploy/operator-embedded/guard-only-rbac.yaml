@@ -1,0 +1,113 @@
+# Supplemental guard-only permissions for an embedded Galpi deployment.
+# Replace every galpi namespace, galpi-sql Service name, and image/secret
+# reference with the installed values. Apply in addition to the base RBAC
+# installed by the Rhiza operator chart or Kustomize overlay.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-guard-controller
+  namespace: galpi
+rules:
+  - apiGroups: ["rhiza.mrchypark.dev"]
+    resources: [rhizaclusters]
+    verbs: [create]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [list]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [galpi-sql]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [rhiza-managed-host]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-guard-controller
+  namespace: galpi
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: galpi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-guard-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhiza-guard-controller-self-review-galpi
+rules:
+  - apiGroups: [authorization.k8s.io]
+    resources: [selfsubjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhiza-guard-controller-self-review-galpi
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-operator
+    namespace: galpi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhiza-guard-controller-self-review-galpi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rhiza-guard-pin-reader
+  namespace: galpi
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rhiza-guard-pin-reader
+  namespace: galpi
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: galpi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rhiza-guard-pin-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rhiza-guard-host-self-review-galpi
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [selfsubjectreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [selfsubjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: rhiza-guard-host-self-review-galpi
+subjects:
+  - kind: ServiceAccount
+    name: rhiza-managed-host
+    namespace: galpi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: rhiza-guard-host-self-review-galpi
+

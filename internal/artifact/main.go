@@ -30,7 +30,11 @@ func Main() {
 
 // Run opens the durable Rhiza and object backends before it starts HTTP serving.
 func Run(ctx context.Context) error {
-	if managedRhizaMode() {
+	managed, err := resolveManagedRhizaMode()
+	if err != nil {
+		return err
+	}
+	if managed {
 		return runManaged(ctx)
 	}
 	cfg, prefix, err := revisionRuntimeConfig()

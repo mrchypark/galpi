@@ -90,6 +90,17 @@ and journal receipt and pending outbox counts in Prometheus text format. Probe
 and metrics requests are excluded. `galpi_metadata_stats_up` reports whether
 the metadata counts were read successfully.
 
+### Rhiza v0.38 storage and operator-managed deployments
+
+Rhiza v0.38.0 uses a breaking storage format. Existing local data directories,
+WALs, and archive prefixes cannot be upgraded in place. Use fresh
+`ARTIFACT_RHIZA_DIR` and Rhiza archive prefix values, or export data logically
+with the previous Galpi release first.
+
+The Helm chart deploys direct local or cluster mode. Operator-managed embedded
+deployments and embedded GuardOnly recovery use the manifests and guide in
+[Operator-managed embedded Galpi](deploy/operator-embedded/README.md).
+
 ## Build and test
 
 From the module root:
