@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -280,6 +281,19 @@ func openManagedRhizaStore(ctx context.Context) (*rhizaStore, operator.V1Alpha2R
 		reconfiguration: profile.Storage.EnableReconfiguration,
 	}
 	return store, profile, nil
+}
+
+// guardProbeHandler exposes the operator's authenticated recovery probe on the
+// application's own HTTP listener for embedded GuardOnly deployments.
+func (s *rhizaStore) guardProbeHandler(next http.Handler) http.Handler {
+	if s == nil || !s.managed {
+		return next
+	}
+	runtime, ok := s.db.(managedRhizaRuntime)
+	if !ok {
+		return next
+	}
+	return managedruntime.WithGuardProbe(next, runtime.app)
 }
 
 func readManagedRuntimeProfile() (operator.V1Alpha2RuntimeProfile, error) {

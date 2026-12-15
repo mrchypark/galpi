@@ -3,7 +3,6 @@ package artifact
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -53,7 +52,7 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			return fmt.Errorf("read pending revision: %w", err)
 		}
 		var item pendingRevision
-		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+		if len(data) > 64<<10 || decodePendingJSON(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
 			return errors.New("invalid durable pending revision")
 		}
 		if _, err := validatePendingRevision(item); err != nil {
@@ -90,7 +89,7 @@ func (s *revisionStore) recoverDurable(ctx context.Context) error {
 			return fmt.Errorf("read orphaned resolved revision: %w", err)
 		}
 		var item pendingRevision
-		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+		if len(data) > 64<<10 || decodePendingJSON(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
 			return errors.New("invalid orphaned resolved revision")
 		}
 		if _, err := validatePendingRevision(item); err != nil {
@@ -365,7 +364,7 @@ func (s *revisionStore) RecoverPeerNode(ctx context.Context, peerNodeID string) 
 			return fmt.Errorf("read pending revision: %w", err)
 		}
 		var item pendingRevision
-		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+		if len(data) > 64<<10 || decodePendingJSON(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
 			return errors.New("invalid durable pending revision")
 		}
 		if item.NodeID != peerNodeID {

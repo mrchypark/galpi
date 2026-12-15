@@ -367,6 +367,25 @@ func validatePendingRevision(pending pendingRevision) ([]byte, error) {
 	return raw, nil
 }
 
+// decodePendingJSON preserves JSON number lexemes so recovered ExecuteRequests
+// keep integer SQL arguments and match Rhiza's request fingerprint.
+func decodePendingJSON(data []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	switch err := decoder.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return errors.New("unexpected trailing JSON value")
+	}
+}
+
 func (s *revisionStore) confirmLifecycleReference(ctx context.Context, pending pendingRevision) error {
 	if pending.LifecycleVersion == 0 {
 		return nil

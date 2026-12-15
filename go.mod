@@ -8,7 +8,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.10.1
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.6.1
 	github.com/minio/minio-go/v7 v7.0.95
-	github.com/mrchypark/rhiza v0.37.0
+	github.com/mrchypark/rhiza v0.38.0
 	google.golang.org/api v0.264.0
 )
 

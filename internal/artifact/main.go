@@ -116,6 +116,7 @@ func runArtifactService(ctx context.Context, started time.Time, store *rhizaStor
 	api.Handle("/api/v1/maintenance/peers/", peerRecoveryHTTPHandler(index))
 	api.Handle("/", handler)
 	handler = api
+	handler = store.guardProbeHandler(handler)
 	// Managed Pods become voters asynchronously. Their readiness probe reports
 	// the real state; direct modes keep the fail-fast startup check.
 	if !store.managed {

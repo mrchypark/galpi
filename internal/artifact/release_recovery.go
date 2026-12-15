@@ -36,7 +36,7 @@ func (s *artifactReleaseStore) recoverDurable(ctx context.Context) error {
 			return fmt.Errorf("read pending artifact release: %w", err)
 		}
 		var item pendingArtifactRelease
-		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+		if len(data) > 64<<10 || decodePendingJSON(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
 			return errors.New("invalid durable pending artifact release")
 		}
 		if err := validatePendingArtifactRelease(item); err != nil {
@@ -65,7 +65,7 @@ func (s *artifactReleaseStore) recoverDurable(ctx context.Context) error {
 			return fmt.Errorf("read orphaned resolved artifact release: %w", err)
 		}
 		var item pendingArtifactRelease
-		if len(data) > 64<<10 || json.Unmarshal(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
+		if len(data) > 64<<10 || decodePendingJSON(data, &item) != nil || revisionHash([]byte(item.Request.RequestID)) != key {
 			return errors.New("invalid orphaned resolved artifact release")
 		}
 		if err := validatePendingArtifactRelease(item); err != nil {
@@ -170,7 +170,7 @@ func (s *artifactReleaseStore) ready(ctx context.Context) error {
 		return fmt.Errorf("%w: durable pending artifact release is missing", s.uncertain)
 	}
 	var durable pendingArtifactRelease
-	if json.Unmarshal(data, &durable) != nil || !samePendingArtifactRelease(durable, *s.pending) {
+	if decodePendingJSON(data, &durable) != nil || !samePendingArtifactRelease(durable, *s.pending) {
 		return fmt.Errorf("%w: durable pending artifact release is mismatched", s.uncertain)
 	}
 	if err := validatePendingArtifactRelease(durable); err != nil {
