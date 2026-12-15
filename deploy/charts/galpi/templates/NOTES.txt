@@ -1,3 +1,2 @@
 Galpi uses Rhiza v0.38 storage. Existing data directories and archive prefixes cannot be upgraded in place. Use fresh storage or export data logically with the previous release first.
 This chart deploys direct local or cluster mode. Operator-managed embedded deployments and embedded GuardOnly recovery use deploy/operator-embedded.
-

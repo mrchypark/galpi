@@ -182,4 +182,3 @@ HTTP port can therefore cause an irreversible seal.
 - `guard-only-rbac.yaml`: guard controller and managed-host permissions.
 - `rhizacluster.yaml`: 3-voter embedded Galpi cluster.
 - `service.yaml`: independent client Service for recovery cutover.
-
