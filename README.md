@@ -90,9 +90,10 @@ and journal receipt and pending outbox counts in Prometheus text format. Probe
 and metrics requests are excluded. `galpi_metadata_stats_up` reports whether
 the metadata counts were read successfully.
 
-### Rhiza v0.38 storage and operator-managed deployments
+### Rhiza v0.41 storage and operator-managed deployments
 
-Rhiza v0.38.0 uses a breaking storage format. Compatibility with later Rhiza
+Rhiza v0.41.0 uses a breaking storage format relative to earlier releases.
+Compatibility with later Rhiza
 releases must be re-validated because CRDs, RBAC, and guard semantics can
 change. Existing local data directories,
 WALs, and archive prefixes cannot be upgraded in place. Use fresh
