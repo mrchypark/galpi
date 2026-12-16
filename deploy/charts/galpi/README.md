@@ -88,8 +88,8 @@ deploy the operator-managed embedded runtime or embedded GuardOnly recovery;
 use [`deploy/operator-embedded`](../../operator-embedded/README.md) for that
 topology.
 
-Rhiza v0.38 storage is not compatible with earlier data directories, WALs, or
-archive prefixes. Use fresh storage for a v0.38 deployment, or export data
+Rhiza v0.41 storage is not compatible with earlier data directories, WALs, or
+archive prefixes. Use fresh storage for a v0.41 deployment, or export data
 logically with the previous release first. Later Rhiza releases require
 re-validation of the chart against their CRD, RBAC, and guard contracts.
 
