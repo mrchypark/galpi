@@ -9,9 +9,10 @@ install this topology.
 
 ## Storage version requirement
 
-Rhiza v0.41.1 uses a breaking storage format relative to earlier releases. Use a fresh object-store prefix
-and a fresh local data directory. Do not reuse pre-v0.41 WALs, checkpoints, or
-archives. The operator refuses mismatched formats. An existing direct
+Rhiza v0.41.1 uses the v0.41 storage format and has no storage-format change
+from v0.41.0. The v0.41 format is incompatible with pre-v0.41 data. Use a fresh
+object-store prefix and a fresh local data directory. Do not reuse pre-v0.41
+WALs, checkpoints, or archives. The operator refuses mismatched formats. An existing direct
 deployment must stay on the previous Galpi release or export its data
 logically with the old binary before starting a fresh v0.41 deployment.
 
