@@ -88,10 +88,8 @@ deploy the operator-managed embedded runtime or embedded GuardOnly recovery;
 use [`deploy/operator-embedded`](../../operator-embedded/README.md) for that
 topology.
 
-Rhiza v0.41 storage is not compatible with earlier data directories, WALs, or
-archive prefixes. Use fresh storage for a v0.41 deployment, or export data
-logically with the previous release first. Later Rhiza releases require
-re-validation of the chart against their CRD, RBAC, and guard contracts.
+Galpi uses Rhiza v0.42.0. Use fresh directories and archive prefixes for new
+clusters. Export pre-v0.41 data logically with the previous binary first.
 
 Set `rhiza.cluster.enabled` to create a three-voter StatefulSet. Cluster mode
 has an isolated three-node Floci S3 test, but crash recovery, migration, and

@@ -74,6 +74,10 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [galpi-sql]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
