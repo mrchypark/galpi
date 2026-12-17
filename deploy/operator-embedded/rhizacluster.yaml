@@ -12,6 +12,7 @@ spec:
   runtimeProfileRef:
     name: galpi-runtime
     key: runtime.json
+  # After bootstrap, scale this CR. The operator owns Deployment replicas.
   replicas: 3
   # "OFF" is manual-only. "A" and "B" enable automatic recovery: operator-to-
   # Pod network isolation or a broken /recovery/probe path can permanently seal

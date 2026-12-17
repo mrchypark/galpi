@@ -90,16 +90,10 @@ and journal receipt and pending outbox counts in Prometheus text format. Probe
 and metrics requests are excluded. `galpi_metadata_stats_up` reports whether
 the metadata counts were read successfully.
 
-### Rhiza v0.41 storage and operator-managed deployments
+### Rhiza v0.42.0 and operator-managed deployments
 
-Rhiza v0.41.1 uses the v0.41 storage format and has no storage-format change
-from v0.41.0. The v0.41 format is incompatible with pre-v0.41 data.
-Compatibility with later Rhiza
-releases must be re-validated because CRDs, RBAC, and guard semantics can
-change. Existing local data directories,
-WALs, and archive prefixes cannot be upgraded in place. Use fresh
-`ARTIFACT_RHIZA_DIR` and Rhiza archive prefix values, or export data logically
-with the previous Galpi release first.
+Use fresh local directories and archive prefixes for new clusters.
+Export pre-v0.41 data logically with the old binary before migrating.
 
 The Helm chart deploys direct local or cluster mode. Operator-managed embedded
 deployments and embedded GuardOnly recovery use the manifests and guide in
