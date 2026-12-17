@@ -92,7 +92,7 @@ the metadata counts were read successfully.
 
 ### Rhiza v0.41 storage and operator-managed deployments
 
-Rhiza v0.41.0 uses a breaking storage format relative to earlier releases.
+Rhiza v0.41.1 uses a breaking storage format relative to earlier releases.
 Compatibility with later Rhiza
 releases must be re-validated because CRDs, RBAC, and guard semantics can
 change. Existing local data directories,

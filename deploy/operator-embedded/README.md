@@ -1,7 +1,7 @@
 # Operator-managed embedded Galpi
 
 This directory contains example manifests for running Galpi as an embedded
-application inside the Rhiza operator's managed HA cluster (Rhiza v0.41.0),
+application inside the Rhiza operator's managed HA cluster (Rhiza v0.41.1),
 including embedded GuardOnly recovery. Later Rhiza releases can change CRDs,
 RBAC, or guard semantics and must be re-validated before use. The Galpi Helm
 chart in `deploy/charts/galpi` deploys direct local or cluster mode and does not
@@ -9,7 +9,7 @@ install this topology.
 
 ## Storage version requirement
 
-Rhiza v0.41.0 uses a breaking storage format relative to earlier releases. Use a fresh object-store prefix
+Rhiza v0.41.1 uses a breaking storage format relative to earlier releases. Use a fresh object-store prefix
 and a fresh local data directory. Do not reuse pre-v0.41 WALs, checkpoints, or
 archives. The operator refuses mismatched formats. An existing direct
 deployment must stay on the previous Galpi release or export its data
@@ -17,15 +17,15 @@ logically with the old binary before starting a fresh v0.41 deployment.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.41.0, installed in the same namespace
+- Rhiza operator and CRDs v0.41.1, installed in the same namespace
   as the `RhizaCluster` (the examples use `galpi`). The Rhiza operator chart
-  watches only its release namespace. The v0.41.0 chart renders
+  watches only its release namespace. The v0.41.1 chart renders
   `repository:tag` and has no digest value, so render it and pin the operator
   image to a digest before applying:
 
   ```sh
   helm template rhiza <rhiza-operator-chart> -n galpi --include-crds |
-    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.41.0|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
+    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.41.1|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
     kubectl apply --server-side -f -
   kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
   kubectl -n galpi get deploy rhiza-operator \
