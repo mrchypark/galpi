@@ -449,13 +449,10 @@ func applyRhizaObjectConfigFile(config *rhiza.Config, path string) error {
 // rhizaConfigFromEnv resolves the standalone service's single-node Rhiza configuration.
 func rhizaConfigFromEnv() (rhiza.Config, error) {
 	mode := strings.TrimSpace(os.Getenv(rhizaModeEnv))
-	if mode == "cluster" {
-		return rhizaHAConfigFromEnv()
-	}
 	if mode != "" && mode != "local" {
-		return rhiza.Config{}, fmt.Errorf("%s must be \"local\" or \"cluster\"", rhizaModeEnv)
+		return rhiza.Config{}, fmt.Errorf("%s must be \"local\" when set", rhizaModeEnv)
 	}
-	for _, key := range []string{"RHIZA_CLUSTER_MEMBERS", "RHIZA_LEARNER", "RHIZA_PEER_TOKEN", "RHIZA_PEER_TOKENS"} {
+	for _, key := range []string{"RHIZA_CLUSTER_ID", "RHIZA_NODE_ID", "RHIZA_PEER_ADDR", "RHIZA_ADMIN_TOKEN", "RHIZA_CLUSTER_MEMBERS", "RHIZA_LEARNER", "RHIZA_PEER_TOKEN", "RHIZA_PEER_TOKENS"} {
 		if strings.TrimSpace(os.Getenv(key)) != "" {
 			return rhiza.Config{}, fmt.Errorf("standalone artifact service does not support %s", key)
 		}

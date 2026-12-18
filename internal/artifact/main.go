@@ -50,6 +50,9 @@ func RunWithConfig(ctx context.Context, cfg rhiza.Config, objectPrefix string) e
 	if cfg.ObjStoreDurability == "" {
 		cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityAsync
 	}
+	if !cfg.Local {
+		return errors.New("standalone artifact runtime requires local mode")
+	}
 	if err := validateArtifactRuntimeConfig(cfg, objectPrefix); err != nil {
 		return err
 	}
@@ -76,6 +79,9 @@ func runManaged(ctx context.Context) error {
 		cfg.ObjStoreDurability = rhiza.ObjectStoreDurabilityBeforeAck
 	}
 	objectPrefix := strings.Trim(os.Getenv("ARTIFACT_OBJECT_PREFIX"), "/")
+	if !cfg.Local {
+		return errors.New("standalone artifact runtime requires local mode")
+	}
 	if err := validateArtifactRuntimeConfig(cfg, objectPrefix); err != nil {
 		return err
 	}
@@ -185,11 +191,6 @@ func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error 
 	}
 	if _, err := blobTransferConfigFromEnv(); err != nil {
 		return err
-	}
-	if !cfg.Local {
-		if err := validateRhizaHAIdentity(cfg); err != nil {
-			return err
-		}
 	}
 	if cfg.ObjStoreDurability != rhiza.ObjectStoreDurabilityBeforeAck && cfg.ObjStoreDurability != rhiza.ObjectStoreDurabilityAsync {
 		return errors.New("artifact runtime requires async or before-ack Rhiza archive durability")

@@ -1,6 +1,0 @@
-apiVersion: v2
-name: galpi
-description: Galpi artifact and release service
-type: application
-version: 0.5.0
-appVersion: "0.5.0"

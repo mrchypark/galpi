@@ -1,2 +1,0 @@
-Galpi uses Rhiza v0.42.0. Export pre-v0.41 data logically before migrating to fresh storage.
-This chart deploys direct local or cluster mode. Operator-managed embedded deployments and embedded GuardOnly recovery use deploy/operator-embedded.

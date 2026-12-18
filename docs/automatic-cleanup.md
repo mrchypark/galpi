@@ -94,11 +94,7 @@ exercise failed and delayed writes, collection, Rhiza recovery, and quorum
 loss. Emulator and isolated S3 results do not establish production GCS or
 Azure behavior, cloud failover, or exhaustive failure interleavings.
 
-Retired-peer recovery requires Rhiza membership inspection. In the pinned Rhiza
-version this is available only for a cluster created with
-`RHIZA_ENABLE_RECONFIGURATION=true` (Helm:
-`rhiza.cluster.enableReconfiguration: true`). The default remains false;
-Galpi does not enable membership changes implicitly. Do not change the
-reconfiguration mode of an existing archive without following Rhiza's
-compatibility and recovery rules. A membership snapshot is observational;
-operator fencing must remain in force throughout recovery.
+Retired-peer recovery requires Rhiza membership inspection. In operator-managed
+clusters, set `Storage.enable_reconfiguration: true` in the runtime profile;
+peer recovery is handled by the Rhiza operator rather than the standalone
+maintenance endpoint.
