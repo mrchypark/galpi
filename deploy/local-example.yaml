@@ -1,0 +1,83 @@
+# Example single-pod Galpi Deployment and Service (direct local mode).
+# Provide an existing Secret named "galpi-object-config" containing
+# "object-store.json" with your Rhiza object-store configuration.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: galpi
+  labels:
+    app.kubernetes.io/name: galpi
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: galpi
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: galpi
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: galpi
+          image: <galpi-repository>@sha256:<galpi-image-digest>
+          ports:
+            - name: http
+              containerPort: 8101
+              protocol: TCP
+          env:
+            - name: ARTIFACT_LISTEN
+              value: "0.0.0.0:8101"
+            - name: ARTIFACT_RHIZA_DIR
+              value: "/data/rhiza"
+            - name: ARTIFACT_RHIZA_OBJECT_CONFIG
+              value: "/etc/galpi/object/object-store.json"
+            - name: ARTIFACT_OBJECT_PREFIX
+              value: "content/"
+            - name: RHIZA_OBJSTORE_DURABILITY
+              value: "before-ack"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: rhiza-data
+              mountPath: /data/rhiza
+            - name: object-config
+              mountPath: /etc/galpi/object
+              readOnly: true
+      volumes:
+        - name: rhiza-data
+          emptyDir: {}
+        - name: object-config
+          secret:
+            secretName: galpi-object-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: galpi
+  labels:
+    app.kubernetes.io/name: galpi
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 8101
+      targetPort: http
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: galpi

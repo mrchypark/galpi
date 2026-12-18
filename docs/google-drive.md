@@ -181,7 +181,6 @@ go test ./...
 go test -race ./internal/artifact -run '^TestDrive' -count=1
 go test ./internal/artifact -run '^TestDriveResumableBlobUpload$' -count=1
 ./scripts/rhiza-cloud-contract.sh
-sh deploy/charts/galpi/tests/drive-render.sh
 ```
 
 These tests use a local Drive protocol boundary and simulated GoAuthy replies.

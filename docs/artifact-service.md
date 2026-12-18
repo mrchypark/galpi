@@ -245,8 +245,8 @@ their outcomes are confirmed. Pending and resolved object pairs are then removed
 interrupted cleanup resumes at startup. The digests remain to preserve request
 idempotency, so they grow with the number of completed requests. The first
 startup after an upgrade scans existing legacy journals once; a large backlog
-can make this startup slow. If using the Helm chart, set its startup probe
-window to accommodate the migration.
+can make this startup slow; size any Kubernetes `startupProbe` window to
+accommodate the migration.
 
 Request IDs and the records needed to prove their outcomes have no expiry. New release request ledger rows also have no expiry.
 Do not prune them by age or during backup, migration, or garbage collection.
@@ -360,18 +360,14 @@ report `galpi_metadata_stats_up 0` and retain prior values; use
 `galpi_metadata_stats_age_seconds` to detect stale data.
 
 Image publication requires a successful `CI` push run on `main` for the exact
-tagged source commit. That workflow includes Go, Helm, and the three-provider
+tagged source commit. That workflow includes Go tests and the three-provider
 Floci contract. A PR-only run or successful run for another commit does not
 satisfy the gate.
 
-Retired-peer recovery requires Rhiza membership inspection. In the pinned Rhiza
-version this is available only for a cluster created with
-`RHIZA_ENABLE_RECONFIGURATION=true` (Helm:
-`rhiza.cluster.enableReconfiguration: true`). The default remains false;
-Galpi does not enable membership changes implicitly. Do not change the
-reconfiguration mode of an existing archive without following Rhiza's
-compatibility and recovery rules. A membership snapshot is observational;
-operator fencing must remain in force throughout recovery.
+Retired-peer recovery requires Rhiza membership inspection. In operator-managed
+clusters, set `Storage.enable_reconfiguration: true` in the runtime profile;
+peer recovery is handled by the Rhiza operator rather than the standalone
+maintenance endpoint.
 
 Revision staging shares temporary storage with blob transfers and the optional
 blob cache. Reserve space for the admitted revision uploads, two largest stored

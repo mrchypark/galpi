@@ -74,29 +74,25 @@ for the Rhiza archive before acknowledging a write. With `async`, loss of the
 local Rhiza data before its archive catches up can lose acknowledged metadata
 and retry records. Use `before-ack` when those records must survive that loss.
 
-The default local mode requires one writer for an artifact namespace. Cluster
-mode uses three Rhiza voters and linearizable reads. Its failure and migration
-paths need further verification before production use. Do not run local and
-cluster deployments against the same archive or content prefix. An unresolved
-mutation can keep readiness failing until Rhiza verifies it.
+The default local mode requires one writer for an artifact namespace. An
+unresolved mutation can keep readiness failing until Rhiza verifies it.
 
-The Helm chart is in `deploy/charts/galpi`. It is disabled by default and uses
-one replica with a `Recreate` deployment strategy. Set `enabled`, an image
-repository and tag, an object-config Secret, and a non-overlapping object
-prefix before deployment. A ConfigMap can be used when the configuration has
-no credentials. The chart exposes `/healthz` and `/readyz` probes.
-`GET /metrics` exposes request and error counts, request and startup duration,
-and journal receipt and pending outbox counts in Prometheus text format. Probe
-and metrics requests are excluded. `galpi_metadata_stats_up` reports whether
-the metadata counts were read successfully.
+An example single-pod Deployment and Service manifest is in
+`deploy/local-example.yaml` (using one replica with a `Recreate` strategy,
+`/healthz`, and `/readyz` probes). `GET /metrics` exposes request and error
+counts, request and startup duration, and journal receipt and pending outbox
+counts in Prometheus text format. Probe and metrics requests are excluded.
+`galpi_metadata_stats_up` reports whether the metadata counts were read
+successfully.
 
-### Rhiza v0.42.0 and operator-managed deployments
+### Rhiza v0.46.0 and operator-managed deployments
 
 Use fresh local directories and archive prefixes for new clusters.
 Export pre-v0.41 data logically with the old binary before migrating.
 
-The Helm chart deploys direct local or cluster mode. Operator-managed embedded
-deployments and embedded GuardOnly recovery use the manifests and guide in
+Direct local single-pod deployments use `deploy/local-example.yaml`.
+Operator-managed HA deployments and embedded GuardOnly recovery use the
+manifests and guide in
 [Operator-managed embedded Galpi](deploy/operator-embedded/README.md).
 
 ## Build and test
@@ -153,7 +149,8 @@ make the package public.
 - `cmd/galpi`: service command.
 - `internal/artifact`: API, revisions, releases, and runtime storage.
 - `deploy/dev/galpi.Dockerfile`: container build.
-- `deploy/charts/galpi`: Helm deployment chart.
+- `deploy/local-example.yaml`: example single-pod direct local manifest.
+- `deploy/operator-embedded`: operator-managed HA and GuardOnly manifests.
 - `docs/artifact-service.md`: detailed service and recovery documentation.
 - `docs/performance-0.4.0.md`: allocation measurements and benchmark scope.
 - `docs/api-performance.md`: full HTTP, HA Rhiza, and three-provider performance CI.
