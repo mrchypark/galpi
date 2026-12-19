@@ -4,16 +4,12 @@
   "PeerPort": 9000,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "galpi-runtime",
-  "EmbeddedRuntime": true,
-  "GuardOnly": {
-    "Version": "before-ack-guard-v1",
-    "WriterImage": "<galpi-repository>@sha256:<galpi-image-digest>",
-    "Service": "galpi-sql",
-    "Policy": {
-      "failureGraceSeconds": 60,
-      "cooldownSeconds": 600,
-      "maxRecoveriesPerDay": 1
-    }
+  "WriterImage": "<galpi-repository>@sha256:<galpi-image-digest>",
+  "Service": "galpi-sql",
+  "Policy": {
+    "failureGraceSeconds": 60,
+    "cooldownSeconds": 600,
+    "maxRecoveriesPerDay": 1
   },
   "Storage": {
     "enable_reconfiguration": true,

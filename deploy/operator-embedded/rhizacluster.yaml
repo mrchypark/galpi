@@ -1,5 +1,5 @@
 # Embedded Galpi cluster managed by the Rhiza operator.
-# Replace the image with the same digest used in GuardOnly.WriterImage.
+# Replace the image with the same digest used in WriterImage.
 apiVersion: rhiza.mrchypark.dev/v1alpha2
 kind: RhizaCluster
 metadata:
