@@ -186,8 +186,8 @@ github.com/mozillazg/go-httpheader v0.2.1 h1:geV7TrjbL8KXSyvghnFm+NyTux/hxwueTSr
 github.com/mozillazg/go-httpheader v0.2.1/go.mod h1:jJ8xECTlalr6ValeXYdOF8fFUISeBAdw6E61aqQma60=
 github.com/mrchypark/latticedb-go v0.17.0 h1:rImzfYMYGuFG5DqaNJZCuPUxWA+WE8e13C0iIxrRgUE=
 github.com/mrchypark/latticedb-go v0.17.0/go.mod h1:0lE7Ig+DYuVRHocNZLNlvAmIEq3xvyJQXIfh83CbHkM=
-github.com/mrchypark/rhiza v0.47.0 h1:twQgTCryhzqDhJKDzfRyz92l/ch+rnEZrlil3UXOJiU=
-github.com/mrchypark/rhiza v0.47.0/go.mod h1:f+pWSGbqIQE9eOb0xWhGmbQNvWfhrdeHtQVzMqauWDY=
+github.com/mrchypark/rhiza v0.48.1 h1:BNNM9AR2AaQEZsFsFjSR3ZALmCeojslxmD/XWOvybIM=
+github.com/mrchypark/rhiza v0.48.1/go.mod h1:f+pWSGbqIQE9eOb0xWhGmbQNvWfhrdeHtQVzMqauWDY=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=
