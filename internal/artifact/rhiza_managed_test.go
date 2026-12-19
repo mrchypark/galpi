@@ -229,7 +229,6 @@ func TestManagedContentConfigAndPrefixValidation(t *testing.T) {
 		"PeerPort": 9000,
 		"EvidenceFormat": "rhiza-managed-request-append-only/v1",
 		"ProfileSecretName": "galpi-runtime",
-		"EmbeddedRuntime": true,
 		"Storage": {
 			"enable_reconfiguration": true,
 			"admin_token": "admin",
