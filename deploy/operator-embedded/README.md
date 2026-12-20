@@ -187,10 +187,12 @@ HTTP port can therefore cause an irreversible seal.
   evidence is missing, stop and escalate.
 - The peer-recovery endpoint (`/api/v1/maintenance/peers/*/recover`) returns
   409 in operator-managed mode. Use the operator recovery path.
-- GuardOnly requires NoPVC writers. Chained recovery keeps up to 64
-  transitions in `status.recoveryHistory` and is bounded by
-  `Policy.maxRecoveriesPerDay` (`0` means unlimited daily count) and
-  `Policy.cooldownSeconds`.
+- GuardOnly requires NoPVC writers. Chained recovery keeps a rolling window of
+  up to 64 transitions in `status.recoveryHistory` (dropping the oldest entry
+  beyond 64). Positive `Policy.maxRecoveriesPerDay` values are clamped to
+  `min(maxRecoveriesPerDay, 64)` per 24h (`0` means unlimited daily count).
+  Omitting `Policy.cooldownSeconds` defaults to `60`; setting it to `0` or a
+  negative value blocks automatic recovery (`AutoBlocked`).
 
 ## Files
 
