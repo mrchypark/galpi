@@ -1,7 +1,7 @@
 # Operator-managed embedded Galpi
 
 This directory contains example manifests for running Galpi as an embedded
-application inside the Rhiza operator's managed HA cluster (Rhiza v0.48.1),
+application inside the Rhiza operator's managed HA cluster (Rhiza v0.48.5),
 including embedded GuardOnly recovery. Later Rhiza releases can change CRDs,
 RBAC, or guard semantics and must be re-validated before use. Direct local
 single-pod deployments use `deploy/local-example.yaml` instead.
@@ -13,15 +13,15 @@ Preserve the old cluster and export data logically before migration.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.48.1, installed in the same namespace
+- Rhiza operator and CRDs v0.48.5, installed in the same namespace
   as the `RhizaCluster` (the examples use `galpi`). The Rhiza operator chart
-  watches only its release namespace. The v0.48.1 chart renders
+  watches only its release namespace. The v0.48.5 chart renders
   `repository:tag` and has no digest value, so render it and pin the operator
   image to a digest before applying:
 
   ```sh
   helm template rhiza <rhiza-operator-chart> -n galpi --include-crds |
-    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.48.1|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
+    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.48.5|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
     kubectl apply --server-side -f -
   kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
   kubectl -n galpi get deploy rhiza-operator \
@@ -64,7 +64,7 @@ narrowing when GuardOnly recovery will create `rhiza-dr-*` targets.
 ## Install
 
 1. Copy `runtime-profile.example.json` outside the repository and replace
-   every placeholder. Rhiza v0.48.1 uses top-level `WriterImage`, `Service`,
+   every placeholder. Rhiza v0.48.5 uses top-level `WriterImage`, `Service`,
    and `Policy` fields (replacing the earlier `EmbeddedRuntime` and `GuardOnly`
    nesting). Use the identical Galpi image digest for `WriterImage` and the CR
    container. Create the immutable Secret:
@@ -108,7 +108,7 @@ narrowing when GuardOnly recovery will create `rhiza-dr-*` targets.
 
 ## Scaling
 
-Apply the v0.48.1 CRDs, operator RBAC and supplemental RBAC first. The
+Apply the v0.48.5 CRDs, operator RBAC and supplemental RBAC first. The
 managed host reads the named Service to check for recovery requests.
 Keep `enable_reconfiguration` enabled. Scale only the RhizaCluster.
 
@@ -187,7 +187,10 @@ HTTP port can therefore cause an irreversible seal.
   evidence is missing, stop and escalate.
 - The peer-recovery endpoint (`/api/v1/maintenance/peers/*/recover`) returns
   409 in operator-managed mode. Use the operator recovery path.
-- GuardOnly requires NoPVC writers. Chained recovery is unsupported.
+- GuardOnly requires NoPVC writers. Chained recovery keeps up to 64
+  transitions in `status.recoveryHistory` and is bounded by
+  `Policy.maxRecoveriesPerDay` (`0` means unlimited daily count) and
+  `Policy.cooldownSeconds`.
 
 ## Files
 
