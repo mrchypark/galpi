@@ -3,12 +3,12 @@ module github.com/mrchypark/galpi
 go 1.27.5
 
 require (
-	cloud.google.com/go/storage v1.71.1
+	cloud.google.com/go/storage v1.72.0
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/minio/minio-go/v7 v7.4.1
-	github.com/mrchypark/rhiza v0.48.5
+	github.com/mrchypark/rhiza v0.48.7
 	google.golang.org/api v0.319.0
 )
 
