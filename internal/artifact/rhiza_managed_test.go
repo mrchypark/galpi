@@ -57,12 +57,12 @@ func TestResolveManagedRhizaMode(t *testing.T) {
 		}, managed: true},
 		{name: "managed guard env", setup: func(t *testing.T) {
 			setManagedIdentity(t)
-			t.Setenv("RHIZA_GENERATION_GUARD", "before-ack-guard-v1")
+			t.Setenv("RHIZA_GENERATION_GUARD", "before-ack-v1")
 		}, managed: true},
 		{name: "invalid mode", setup: func(t *testing.T) { t.Setenv("RHIZA_APP_MODE", "typo") }, wantErr: true},
 		{name: "partial identity", setup: func(t *testing.T) { t.Setenv("RHIZA_CLUSTER_NAME", "galpi") }, wantErr: true},
 		{name: "partial guard marker", setup: func(t *testing.T) {
-			t.Setenv("RHIZA_GENERATION_GUARD", "before-ack-guard-v1")
+			t.Setenv("RHIZA_GENERATION_GUARD", "before-ack-v1")
 		}, wantErr: true},
 		{name: "direct conflicts with operator", setup: func(t *testing.T) {
 			t.Setenv("RHIZA_APP_MODE", "direct")

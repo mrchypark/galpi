@@ -85,13 +85,13 @@ counts in Prometheus text format. Probe and metrics requests are excluded.
 `galpi_metadata_stats_up` reports whether the metadata counts were read
 successfully.
 
-### Rhiza v0.48.7 and operator-managed deployments
+### Rhiza v0.49.1 and operator-managed deployments
 
 Use fresh local directories and archive prefixes for new clusters.
 Export pre-v0.41 data logically with the old binary before migrating.
 
 Direct local single-pod deployments use `deploy/local-example.yaml`.
-Operator-managed HA deployments and embedded GuardOnly recovery use the
+Operator-managed HA deployments and embedded guarded recovery use the
 manifests and guide in
 [Operator-managed embedded Galpi](deploy/operator-embedded/README.md).
 
@@ -150,7 +150,7 @@ make the package public.
 - `internal/artifact`: API, revisions, releases, and runtime storage.
 - `deploy/dev/galpi.Dockerfile`: container build.
 - `deploy/local-example.yaml`: example single-pod direct local manifest.
-- `deploy/operator-embedded`: operator-managed HA and GuardOnly manifests.
+- `deploy/operator-embedded`: operator-managed HA and guarded recovery manifests.
 - `docs/artifact-service.md`: detailed service and recovery documentation.
 - `docs/performance-0.4.0.md`: allocation measurements and benchmark scope.
 - `docs/api-performance.md`: full HTTP, HA Rhiza, and three-provider performance CI.

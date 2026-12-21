@@ -355,7 +355,7 @@ func openManagedRhizaStore(ctx context.Context) (*rhizaStore, operator.V1Alpha2R
 }
 
 // guardProbeHandler exposes the operator's authenticated recovery probe on the
-// application's own HTTP listener for embedded GuardOnly deployments.
+// application's own HTTP listener for embedded guarded deployments.
 func (s *rhizaStore) guardProbeHandler(next http.Handler) http.Handler {
 	if s == nil || !s.managed {
 		return next
