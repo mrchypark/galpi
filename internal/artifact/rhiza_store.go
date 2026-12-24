@@ -693,6 +693,41 @@ func (s *rhizaStore) waitReady(ctx context.Context) error {
 	}
 }
 
+// hasSchemaObjects checks whether every named SQLite table, index, or trigger
+// already exists via a single read-only query, letting startup skip redundant
+// DDL consensus rounds on already-initialized clusters while keeping legacy
+// Rhiza migration ledgers unchanged.
+func (s *rhizaStore) hasSchemaObjects(ctx context.Context, names ...string) (bool, error) {
+	if s == nil || s.db == nil || len(names) == 0 {
+		return false, nil
+	}
+	placeholders := strings.Repeat("?,", len(names))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(names))
+	for i, name := range names {
+		args[i] = name
+	}
+	rows, err := s.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         `SELECT COUNT(DISTINCT name) FROM sqlite_master WHERE type IN ('table','index','trigger') AND name IN (` + placeholders + `)`,
+		Args:        args,
+		Consistency: s.readConsistency(),
+	})
+	if err != nil {
+		return false, err
+	}
+	if len(rows.Rows) == 0 || len(rows.Rows[0]) == 0 {
+		return false, nil
+	}
+	switch count := rows.Rows[0][0].(type) {
+	case int64:
+		return count == int64(len(names)), nil
+	case float64:
+		return int64(count) == int64(len(names)), nil
+	default:
+		return false, nil
+	}
+}
+
 // migrate applies the stable artifact metadata migrations. Version 1 and 2
 // match existing archives exactly. Later legacy migration versions may remain
 // in an archive ledger and Rhiza accepts this prefix of the migration history.

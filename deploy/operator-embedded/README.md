@@ -1,7 +1,7 @@
 # Operator-managed embedded Galpi
 
 This directory contains example manifests for running Galpi as an embedded
-application inside the Rhiza operator's managed HA cluster (Rhiza v0.49.1),
+application inside the Rhiza operator's managed HA cluster (Rhiza v0.51.1),
 including embedded guarded recovery. Later Rhiza releases can change CRDs,
 RBAC, or guard semantics and must be re-validated before use. Direct local
 single-pod deployments use `deploy/local-example.yaml` instead.
@@ -13,15 +13,20 @@ Preserve the old cluster and export data logically before migration.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.49.1, installed in the same namespace
-  as the `RhizaCluster` (the examples use `galpi`). The Rhiza operator chart
-  watches only its release namespace. The v0.49.1 chart renders
-  `repository:tag` and has no digest value, so render it and pin the operator
-  image to a digest before applying:
+- Rhiza operator and CRDs v0.51.1, installed in the same namespace
+  as the `RhizaCluster` (the examples use `galpi`). By default the Rhiza
+  operator chart watches its release namespace; for multi-namespace installs,
+  set `watchNamespaces` (explicit comma-separated namespaces render RBAC and
+  `ValidatingAdmissionPolicyBinding` in each listed namespace; `"*"` watches
+  all namespaces and requires tenant namespaces to supply their own
+  `rhiza-managed-host` ServiceAccount/RBAC), and tune `pollInterval` and
+  `concurrency` as needed. The v0.51.1
+  chart renders `repository:tag` and has no digest value, so render it and pin
+  the operator image to a digest before applying:
 
   ```sh
   helm template rhiza <rhiza-operator-chart> -n galpi --include-crds |
-    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.49.1|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
+    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.51.1|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
     kubectl apply --server-side -f -
   kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
   kubectl -n galpi get deploy rhiza-operator \
@@ -31,10 +36,12 @@ Preserve the old cluster and export data logically before migration.
   The final image reference must contain `@sha256:`. Do not use the chart's
   mutable tag with the operator's privileged RBAC.
 
-  Multi-namespace installs need their own watch configuration and RBAC in each
-  target namespace, and `guard-only-rbac.yaml` subjects must name the
-  operator ServiceAccount in that namespace. This guide keeps the operator,
-  CR, profile Secret, and Service in one namespace.
+  The chart also installs a `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`,
+  Kubernetes 1.30+) that blocks direct `spec.replicas` changes on Rhiza-managed
+  Deployments while permitting normal updates such as `kubectl rollout restart`.
+  When using `watchNamespaces`, apply `guard-only-rbac.yaml` in each target
+  namespace with subjects pointing to the operator ServiceAccount. This guide
+  keeps the operator, CR, profile Secret, and Service in one namespace.
 - An S3, GCS, or Azure object store that supports conditional HEAD updates.
 - Galpi and Rhiza operator images pinned by digest.
 - A dedicated namespace and a network policy that restricts the Galpi HTTP
@@ -64,10 +71,12 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
 ## Install
 
 1. Copy `runtime-profile.example.json` outside the repository and replace
-   every placeholder. Rhiza v0.49.1 uses top-level `WriterImage`, `Service`,
-   and `Policy` fields (replacing the earlier `EmbeddedRuntime` and `GuardOnly`
-   nesting). Use the identical Galpi image digest for `WriterImage` and the CR
-   container. Create the immutable Secret:
+   every placeholder. Rhiza v0.51.1 uses top-level `WriterImage`, `Service`,
+   `Policy`, and optional `TmpSizeLimitMiB` fields (replacing the earlier
+   `EmbeddedRuntime` and `GuardOnly` nesting), and supports
+   `Storage.objstore_archive_compression: true` for S2 archive compression. Use
+   the identical Galpi image digest for `WriterImage` and the CR container.
+   Create the immutable Secret:
 
    ```sh
    kubectl -n galpi create secret generic galpi-runtime \
@@ -81,8 +90,9 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
    `automaticRecovery: "OFF"` is manual-only. Setting `"A"` or `"B"`
    enables automatic recovery: operator-to-Pod network isolation or a broken
    `/recovery/probe` path can permanently seal a healthy source quorum after
-   `failureGraceSeconds`. Enable automatic modes only after validating the
-   probe path.
+   `failureGraceSeconds` (which can be overridden on the CR via
+   `spec.failureGraceSeconds` without recreating the immutable Secret). Enable
+   automatic modes only after validating the probe path.
 4. Create the independent Service with the CR's actual UID. Keep the Service
    and its UID for the life of the cluster. This manifest is one-time
    bootstrap state: the guard controller owns `spec.selector` during
@@ -108,7 +118,7 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
 
 ## Scaling
 
-Apply the v0.49.1 CRDs, operator RBAC and supplemental RBAC first. The
+Apply the v0.51.1 CRDs, operator RBAC and supplemental RBAC first. The
 managed host reads the named Service to check for recovery requests.
 Keep `enable_reconfiguration` enabled. Scale only the RhizaCluster.
 

@@ -97,17 +97,24 @@ func newRevisionStoreWithResolver(ctx context.Context, index *rhizaStore, object
 	if err := ensureJournalReceipts(ctx, index); err != nil {
 		return nil, err
 	}
-	result, err := index.db.Execute(ctx, rhiza.ExecuteRequest{RequestID: rhizaRequestID("revision-schema", "v1"), Statements: []rhiza.SQLStatement{
-		{SQL: `CREATE TABLE IF NOT EXISTS galpi_revision_head (workspace TEXT NOT NULL, product TEXT NOT NULL, document TEXT NOT NULL, revision TEXT NOT NULL, parent TEXT NOT NULL, operation TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(workspace,product,document))`},
-		{SQL: `CREATE TABLE IF NOT EXISTS galpi_revision_history (workspace TEXT NOT NULL, product TEXT NOT NULL, document TEXT NOT NULL, revision TEXT NOT NULL, parent TEXT NOT NULL, operation TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(workspace,product,document,revision), UNIQUE(workspace,product,document,operation))`},
-		{SQL: `CREATE TRIGGER IF NOT EXISTS galpi_revision_insert AFTER INSERT ON galpi_revision_head BEGIN INSERT INTO galpi_revision_history VALUES(NEW.workspace,NEW.product,NEW.document,NEW.revision,NEW.parent,NEW.operation,NEW.record); END`},
-		{SQL: `CREATE TRIGGER IF NOT EXISTS galpi_revision_update AFTER UPDATE ON galpi_revision_head BEGIN INSERT INTO galpi_revision_history VALUES(NEW.workspace,NEW.product,NEW.document,NEW.revision,NEW.parent,NEW.operation,NEW.record); END`},
-	}})
-	if err != nil {
-		return nil, fmt.Errorf("initialize revision index: %w", err)
-	}
-	if result.Status != rhiza.MutationCommitted {
-		return nil, fmt.Errorf("initialize revision index: mutation status %q", result.Status)
+	if ok, err := index.hasSchemaObjects(ctx,
+		"galpi_revision_head",
+		"galpi_revision_history",
+		"galpi_revision_insert",
+		"galpi_revision_update",
+	); err != nil || !ok {
+		result, err := index.db.Execute(ctx, rhiza.ExecuteRequest{RequestID: rhizaRequestID("revision-schema", "v1"), Statements: []rhiza.SQLStatement{
+			{SQL: `CREATE TABLE IF NOT EXISTS galpi_revision_head (workspace TEXT NOT NULL, product TEXT NOT NULL, document TEXT NOT NULL, revision TEXT NOT NULL, parent TEXT NOT NULL, operation TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(workspace,product,document))`},
+			{SQL: `CREATE TABLE IF NOT EXISTS galpi_revision_history (workspace TEXT NOT NULL, product TEXT NOT NULL, document TEXT NOT NULL, revision TEXT NOT NULL, parent TEXT NOT NULL, operation TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(workspace,product,document,revision), UNIQUE(workspace,product,document,operation))`},
+			{SQL: `CREATE TRIGGER IF NOT EXISTS galpi_revision_insert AFTER INSERT ON galpi_revision_head BEGIN INSERT INTO galpi_revision_history VALUES(NEW.workspace,NEW.product,NEW.document,NEW.revision,NEW.parent,NEW.operation,NEW.record); END`},
+			{SQL: `CREATE TRIGGER IF NOT EXISTS galpi_revision_update AFTER UPDATE ON galpi_revision_head BEGIN INSERT INTO galpi_revision_history VALUES(NEW.workspace,NEW.product,NEW.document,NEW.revision,NEW.parent,NEW.operation,NEW.record); END`},
+		}})
+		if err != nil {
+			return nil, fmt.Errorf("initialize revision index: %w", err)
+		}
+		if result.Status != rhiza.MutationCommitted {
+			return nil, fmt.Errorf("initialize revision index: mutation status %q", result.Status)
+		}
 	}
 	if err := ensureGenerationReferenceIndex(ctx, index); err != nil {
 		return nil, err

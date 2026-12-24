@@ -4,6 +4,7 @@
   "PeerPort": 9000,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "galpi-runtime",
+  "TmpSizeLimitMiB": 256,
   "WriterImage": "<galpi-repository>@sha256:<galpi-image-digest>",
   "Service": "galpi-sql",
   "Policy": {
@@ -22,6 +23,7 @@
     "objstore_insecure": false,
     "objstore_access_key": "<access-key>",
     "objstore_secret_key": "<secret-key>",
-    "objstore_durability": "before-ack"
+    "objstore_durability": "before-ack",
+    "objstore_archive_compression": true
   }
 }

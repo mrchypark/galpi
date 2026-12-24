@@ -60,6 +60,9 @@ func ensureJournalFence(ctx context.Context, index *rhizaStore, objects revision
 // The compact receipt preserves request identity after remote journal objects
 // are removed. Its Rhiza mutation uses the configured archive durability.
 func ensureJournalReceipts(ctx context.Context, index *rhizaStore) error {
+	if ok, err := index.hasSchemaObjects(ctx, "galpi_journal_receipt"); err == nil && ok {
+		return nil
+	}
 	result, err := index.db.Execute(ctx, rhiza.ExecuteRequest{
 		RequestID: rhizaRequestID("journal-receipt-schema", "v1"),
 		SQL:       `CREATE TABLE IF NOT EXISTS galpi_journal_receipt (id TEXT PRIMARY KEY, digest TEXT NOT NULL)`,

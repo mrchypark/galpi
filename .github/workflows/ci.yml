@@ -35,7 +35,7 @@ jobs:
         env:
           GOTOOLCHAIN: local
           GOFLAGS: -mod=readonly
-        run: go test ./...
+        run: go test -tags s3,gcs,azure ./...
 
   floci-contract:
     name: Floci contract (S3, GCS, Azure)
