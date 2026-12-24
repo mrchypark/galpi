@@ -112,7 +112,7 @@ case "$docker_arch" in
   arm64|aarch64) goarch=arm64 ;;
   *) printf 'unsupported Docker server architecture: %s\n' "$docker_arch" >&2; exit 1 ;;
 esac
-CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go test -c -o "$tmp/artifact-contract.test" ./internal/artifact
+CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go test -tags s3,gcs,azure -c -o "$tmp/artifact-contract.test" ./internal/artifact
 network_id=$(docker --context "$docker_context" network create --internal --label "$label=$runid" "$runid")
 s3_id=$(docker --context "$docker_context" run -d --label "$label=$runid" --network "$network_id" floci/floci@sha256:e0b292df4dc9559b7b1bf4f51bdda4bb8e269276236438cd03cae661260ea8a9)
 gcs_id=$(docker --context "$docker_context" run -d --label "$label=$runid" --network "$network_id" floci/floci-gcp@sha256:eae9683d806ceb643bcb36aee97cdb8cad13c3e2959cd053bf40e481994fde12)

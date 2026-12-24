@@ -85,7 +85,7 @@ counts in Prometheus text format. Probe and metrics requests are excluded.
 `galpi_metadata_stats_up` reports whether the metadata counts were read
 successfully.
 
-### Rhiza v0.49.1 and operator-managed deployments
+### Rhiza v0.51.1 and operator-managed deployments
 
 Use fresh local directories and archive prefixes for new clusters.
 Export pre-v0.41 data logically with the old binary before migrating.
@@ -100,7 +100,7 @@ manifests and guide in
 From the module root:
 
 ```sh
-go test ./...
+go test -tags s3,gcs,azure ./...
 docker build -f deploy/dev/galpi.Dockerfile -t galpi:local .
 ```
 

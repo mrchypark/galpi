@@ -259,7 +259,7 @@ upgrading; roll back the binary only together with a consistent pre-upgrade back
 
 ## Build and test
 
-From the module root, run `go test ./...` for the unit tests. Build the image
+From the module root, run `go test -tags s3,gcs,azure ./...` for the unit tests. Build the image
 with `docker build -f deploy/dev/galpi.Dockerfile -t galpi:local .`.
 
 ## Recovery verification
@@ -275,7 +275,7 @@ lost activation response after the write commits.
 The same script starts three embedded Rhiza voters against isolated Floci S3.
 It checks concurrent writes and retries, cross-node release rollback, a
 one-voter failure, loss of quorum, and recovery after a voter restarts. The
-normal `go test ./...` run skips this test without the isolated endpoint.
+normal `go test -tags s3,gcs,azure ./...` run skips this test without the isolated endpoint.
 
 The cloud recovery test closes the stores before simulating local data loss. It
 does not establish recovery from a process killed during a write or from a real

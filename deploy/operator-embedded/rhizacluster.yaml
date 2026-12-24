@@ -18,13 +18,23 @@ spec:
   # Pod network isolation or a broken /recovery/probe path can permanently seal
   # a healthy source quorum after failureGraceSeconds.
   automaticRecovery: "OFF"
+  # Optional CR-level override for Policy.failureGraceSeconds without
+  # recreating the immutable runtime profile Secret.
+  failureGraceSeconds: 60
   deletionPolicy: Orphan
   workload:
     podTemplate:
       spec:
+        terminationGracePeriodSeconds: 30
         containers:
           - name: galpi
             image: <galpi-repository>@sha256:<galpi-image-digest>
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                memory: 512Mi
             ports:
               - {name: http, containerPort: 8081, protocol: TCP}
               - {name: peer-quic, containerPort: 9000, protocol: UDP}

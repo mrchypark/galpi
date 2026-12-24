@@ -11,6 +11,26 @@ import (
 // Every SQL change to history or its projection invalidates the audit. The
 // projection is only a shortcut after a complete validation of the same epoch.
 func ensureGenerationReferenceIndex(ctx context.Context, index *rhizaStore) error {
+	if ok, err := index.hasSchemaObjects(ctx,
+		"galpi_revision_reference_epoch",
+		"galpi_revision_body_reference",
+		"galpi_revision_body_reference_key",
+		"galpi_revision_history_epoch_INSERT",
+		"galpi_revision_history_epoch_UPDATE",
+		"galpi_revision_history_epoch_DELETE",
+		"galpi_revision_body_reference_epoch_INSERT",
+		"galpi_revision_body_reference_epoch_UPDATE",
+		"galpi_revision_body_reference_epoch_DELETE",
+		"galpi_revision_reference_insert",
+		"galpi_revision_reference_update",
+		"galpi_revision_reference_delete",
+	); err == nil && ok {
+		if _, err := referenceEpoch(ctx, index); err == nil {
+			if v, err := index.Get(ctx, "galpi-body-reference-index-v1"); err == nil && v == "complete" {
+				return nil
+			}
+		}
+	}
 	body := `CASE WHEN json_valid(NEW.record) THEN COALESCE(NULLIF(json_extract(NEW.record,'$.body_key'),''),json_extract(NEW.record,'$.body_hash'),'') ELSE '' END`
 	statements := []rhiza.SQLStatement{
 		{SQL: `CREATE TABLE IF NOT EXISTS galpi_revision_reference_epoch (id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL CHECK(epoch>=0))`},

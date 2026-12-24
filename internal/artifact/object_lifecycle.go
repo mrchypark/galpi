@@ -46,6 +46,9 @@ func newObjectLifecycle(ctx context.Context, index *rhizaStore) (*objectLifecycl
 		return nil, errors.New("object lifecycle requires an open rhiza store")
 	}
 	l := &objectLifecycle{index: index, executeMutation: index.db.Execute, resolveMutation: index.db.ResolveExecute}
+	if ok, err := index.hasSchemaObjects(ctx, "galpi_object_lifecycle"); err == nil && ok {
+		return l, nil
+	}
 	request := rhiza.ExecuteRequest{RequestID: rhizaRequestID("object-lifecycle-schema", "v1"), SQL: `CREATE TABLE IF NOT EXISTS galpi_object_lifecycle (
 		body_key TEXT PRIMARY KEY,
 		body_hash TEXT NOT NULL,

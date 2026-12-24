@@ -79,19 +79,28 @@ func newArtifactReleaseStore(ctx context.Context, artifacts artifactStore, index
 		nodeID = rhizaNodeID
 	}
 	s := &artifactReleaseStore{artifacts: artifacts, index: index, objects: revisions.objects, nodeID: nodeID, execute: index.db.Execute, resolve: index.db.ResolveExecute}
-	result, err := s.execute(ctx, rhiza.ExecuteRequest{RequestID: rhizaRequestID("artifact-release-schema", "v1"), Statements: []rhiza.SQLStatement{
-		{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release (workspace TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(workspace,collection,id))`},
-		{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release_active (workspace TEXT NOT NULL, collection TEXT NOT NULL, release_id TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(workspace,collection))`},
-		{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release_operation (workspace TEXT NOT NULL, collection TEXT NOT NULL, operation TEXT NOT NULL, release_id TEXT NOT NULL, expected_generation INTEGER NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(workspace,collection,operation))`},
-		{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release_history (workspace TEXT NOT NULL, collection TEXT NOT NULL, generation INTEGER NOT NULL, release_id TEXT NOT NULL, operation TEXT NOT NULL, PRIMARY KEY(workspace,collection,generation))`},
-		releaseLedgerSchema(),
-		{SQL: `CREATE TRIGGER IF NOT EXISTS galpi_artifact_release_activate AFTER INSERT ON galpi_artifact_release_operation BEGIN INSERT INTO galpi_artifact_release_active(workspace,collection,release_id,generation) VALUES(NEW.workspace,NEW.collection,NEW.release_id,NEW.generation) ON CONFLICT(workspace,collection) DO UPDATE SET release_id=excluded.release_id,generation=excluded.generation WHERE galpi_artifact_release_active.generation=NEW.expected_generation; INSERT INTO galpi_artifact_release_history(workspace,collection,generation,release_id,operation) VALUES(NEW.workspace,NEW.collection,NEW.generation,NEW.release_id,NEW.operation); END`},
-	}})
-	if err != nil || result.Status != rhiza.MutationCommitted {
-		if err != nil {
-			return nil, fmt.Errorf("initialize artifact release store: %w", err)
+	if ok, err := index.hasSchemaObjects(ctx,
+		"galpi_artifact_release",
+		"galpi_artifact_release_active",
+		"galpi_artifact_release_operation",
+		"galpi_artifact_release_history",
+		"galpi_release_request",
+		"galpi_artifact_release_activate",
+	); err != nil || !ok {
+		result, err := s.execute(ctx, rhiza.ExecuteRequest{RequestID: rhizaRequestID("artifact-release-schema", "v1"), Statements: []rhiza.SQLStatement{
+			{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release (workspace TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(workspace,collection,id))`},
+			{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release_active (workspace TEXT NOT NULL, collection TEXT NOT NULL, release_id TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(workspace,collection))`},
+			{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release_operation (workspace TEXT NOT NULL, collection TEXT NOT NULL, operation TEXT NOT NULL, release_id TEXT NOT NULL, expected_generation INTEGER NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(workspace,collection,operation))`},
+			{SQL: `CREATE TABLE IF NOT EXISTS galpi_artifact_release_history (workspace TEXT NOT NULL, collection TEXT NOT NULL, generation INTEGER NOT NULL, release_id TEXT NOT NULL, operation TEXT NOT NULL, PRIMARY KEY(workspace,collection,generation))`},
+			releaseLedgerSchema(),
+			{SQL: `CREATE TRIGGER IF NOT EXISTS galpi_artifact_release_activate AFTER INSERT ON galpi_artifact_release_operation BEGIN INSERT INTO galpi_artifact_release_active(workspace,collection,release_id,generation) VALUES(NEW.workspace,NEW.collection,NEW.release_id,NEW.generation) ON CONFLICT(workspace,collection) DO UPDATE SET release_id=excluded.release_id,generation=excluded.generation WHERE galpi_artifact_release_active.generation=NEW.expected_generation; INSERT INTO galpi_artifact_release_history(workspace,collection,generation,release_id,operation) VALUES(NEW.workspace,NEW.collection,NEW.generation,NEW.release_id,NEW.operation); END`},
+		}})
+		if err != nil || result.Status != rhiza.MutationCommitted {
+			if err != nil {
+				return nil, fmt.Errorf("initialize artifact release store: %w", err)
+			}
+			return nil, fmt.Errorf("initialize artifact release store: mutation status %q", result.Status)
 		}
-		return nil, fmt.Errorf("initialize artifact release store: mutation status %q", result.Status)
 	}
 	if err := s.recoverDurable(ctx); err != nil {
 		return nil, err

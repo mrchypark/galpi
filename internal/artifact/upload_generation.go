@@ -23,6 +23,15 @@ func newUploadGenerationStore(ctx context.Context, index *rhizaStore) (*uploadGe
 	if index == nil || index.db == nil {
 		return nil, errors.New("upload generation requires an open rhiza store")
 	}
+	if ok, err := index.hasSchemaObjects(ctx, "galpi_upload_generation"); err == nil && ok {
+		rows, err := index.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         `SELECT 1 FROM galpi_upload_generation WHERE id=1`,
+			Consistency: index.readConsistency(),
+		})
+		if err == nil && len(rows.Rows) == 1 {
+			return &uploadGenerationStore{index: index}, nil
+		}
+	}
 	result, err := index.db.Execute(ctx, rhiza.ExecuteRequest{
 		RequestID: rhizaRequestID("upload-generation-schema", "v1"),
 		Statements: []rhiza.SQLStatement{
