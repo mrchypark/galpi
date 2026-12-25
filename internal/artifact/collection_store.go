@@ -1,0 +1,208 @@
+package artifact
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/mrchypark/rhiza"
+)
+
+// ArtifactCollectionView describes a registered collection's configuration.
+type ArtifactCollectionView struct {
+	Workspace   string `json:"workspace"`
+	Collection  string `json:"collection"`
+	BlobEnabled bool   `json:"blob_enabled"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+}
+
+// ArtifactCollectionListPage is a cursor-paginated list of registered collections.
+type ArtifactCollectionListPage struct {
+	Collections []ArtifactCollectionView `json:"collections"`
+	NextCursor  string                   `json:"next_cursor,omitempty"`
+}
+
+// artifactCollectionStore persists explicit collection settings (such as
+// blob_enabled) in Rhiza SQLite. Unregistered collections default to
+// blob_enabled=false so existing artifact paths stay backward compatible.
+type artifactCollectionStore struct {
+	index       *rhizaStore
+	mu          sync.Mutex
+	schemaReady bool
+}
+
+func newArtifactCollectionStore(ctx context.Context, index *rhizaStore) (*artifactCollectionStore, error) {
+	if index == nil || index.db == nil {
+		return nil, errors.New("rhiza store is required")
+	}
+	s := &artifactCollectionStore{index: index}
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *artifactCollectionStore) ensureSchema(ctx context.Context) error {
+	if s.schemaReady {
+		return nil
+	}
+	if ok, err := s.index.hasSchemaObjects(ctx, "galpi_collection"); err == nil && ok {
+		s.schemaReady = true
+		return nil
+	}
+	res, err := s.index.db.Execute(ctx, rhiza.ExecuteRequest{
+		RequestID: rhizaRequestID("collection-schema", "v1"),
+		SQL: `CREATE TABLE IF NOT EXISTS galpi_collection (
+			workspace TEXT NOT NULL,
+			collection TEXT NOT NULL,
+			blob_enabled INTEGER NOT NULL DEFAULT 0 CHECK(blob_enabled IN (0, 1)),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY(workspace, collection)
+		)`,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize collection store: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return fmt.Errorf("initialize collection store: mutation status %q", res.Status)
+	}
+	s.schemaReady = true
+	return nil
+}
+
+func (s *artifactCollectionStore) UpsertCollection(ctx context.Context, workspace, collection string, blobEnabled bool) (ArtifactCollectionView, error) {
+	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) {
+		return ArtifactCollectionView{}, errors.New("invalid artifact collection scope")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSchema(ctx); err != nil {
+		return ArtifactCollectionView{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	flag := 0
+	if blobEnabled {
+		flag = 1
+	}
+	res, err := s.index.db.Execute(ctx, rhiza.ExecuteRequest{
+		RequestID: rhizaRequestID("collection-upsert", workspace+"-"+collection),
+		SQL: `INSERT INTO galpi_collection(workspace, collection, blob_enabled, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?)
+			ON CONFLICT(workspace, collection) DO UPDATE SET
+				blob_enabled = excluded.blob_enabled,
+				updated_at = excluded.updated_at`,
+		Args: []any{workspace, collection, flag, now, now},
+	})
+	if err != nil {
+		return ArtifactCollectionView{}, fmt.Errorf("upsert collection: %w", err)
+	}
+	if res.Status != rhiza.MutationCommitted {
+		return ArtifactCollectionView{}, fmt.Errorf("upsert collection: mutation status %q", res.Status)
+	}
+	return s.getLocked(ctx, workspace, collection)
+}
+
+func (s *artifactCollectionStore) GetCollection(ctx context.Context, workspace, collection string) (ArtifactCollectionView, error) {
+	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) {
+		return ArtifactCollectionView{}, errors.New("invalid artifact collection scope")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSchema(ctx); err != nil {
+		return ArtifactCollectionView{}, err
+	}
+	return s.getLocked(ctx, workspace, collection)
+}
+
+func (s *artifactCollectionStore) getLocked(ctx context.Context, workspace, collection string) (ArtifactCollectionView, error) {
+	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         `SELECT blob_enabled, created_at, updated_at FROM galpi_collection WHERE workspace=? AND collection=?`,
+		Args:        []any{workspace, collection},
+		Consistency: s.index.readConsistency(),
+	})
+	if err != nil {
+		return ArtifactCollectionView{}, fmt.Errorf("read collection: %w", err)
+	}
+	if len(rows.Rows) == 0 {
+		return ArtifactCollectionView{}, errRevisionNotFound
+	}
+	if len(rows.Rows) != 1 || len(rows.Rows[0]) != 3 {
+		return ArtifactCollectionView{}, errors.New("invalid collection record")
+	}
+	flag, ok1 := rows.Rows[0][0].(int64)
+	createdAt, ok2 := rows.Rows[0][1].(string)
+	updatedAt, ok3 := rows.Rows[0][2].(string)
+	if !ok1 || !ok2 || !ok3 || (flag != 0 && flag != 1) {
+		return ArtifactCollectionView{}, errors.New("invalid collection record")
+	}
+	return ArtifactCollectionView{
+		Workspace:   workspace,
+		Collection:  collection,
+		BlobEnabled: flag == 1,
+		CreatedAt:   createdAt,
+		UpdatedAt:   updatedAt,
+	}, nil
+}
+
+// IsBlobEnabled reports whether the named collection explicitly opted into blob
+// storage. Unregistered collections default to false.
+func (s *artifactCollectionStore) IsBlobEnabled(ctx context.Context, workspace, collection string) (bool, error) {
+	v, err := s.GetCollection(ctx, workspace, collection)
+	if errors.Is(err, errRevisionNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return v.BlobEnabled, nil
+}
+
+// ListCollections returns registered collections in workspace in lexical order.
+func (s *artifactCollectionStore) ListCollections(ctx context.Context, workspace, after string, limit int) ([]ArtifactCollectionView, string, error) {
+	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || (after != "" && !artifactIdentifier.MatchString(after)) || limit < 1 || limit > 100 {
+		return nil, "", errors.New("invalid collection list")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureSchema(ctx); err != nil {
+		return nil, "", err
+	}
+	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         `SELECT collection, blob_enabled, created_at, updated_at FROM galpi_collection WHERE workspace=? AND collection>? ORDER BY collection LIMIT ?`,
+		Args:        []any{workspace, after, limit + 1},
+		Consistency: s.index.readConsistency(),
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("list collections: %w", err)
+	}
+	items := make([]ArtifactCollectionView, 0, min(len(rows.Rows), limit))
+	next := ""
+	for _, row := range rows.Rows {
+		if len(row) != 4 {
+			return nil, "", errors.New("invalid collection record")
+		}
+		col, ok1 := row[0].(string)
+		flag, ok2 := row[1].(int64)
+		createdAt, ok3 := row[2].(string)
+		updatedAt, ok4 := row[3].(string)
+		if !ok1 || !ok2 || !ok3 || !ok4 || !artifactIdentifier.MatchString(col) || (flag != 0 && flag != 1) {
+			return nil, "", errors.New("invalid collection record")
+		}
+		if len(items) == limit {
+			next = items[len(items)-1].Collection
+			break
+		}
+		items = append(items, ArtifactCollectionView{
+			Workspace:   workspace,
+			Collection:  col,
+			BlobEnabled: flag == 1,
+			CreatedAt:   createdAt,
+			UpdatedAt:   updatedAt,
+		})
+	}
+	return items, next, nil
+}

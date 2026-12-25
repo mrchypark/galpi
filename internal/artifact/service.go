@@ -13,6 +13,16 @@ import (
 )
 
 func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhizaStore) (http.Handler, *artifactReleaseStore, error) {
+	return artifactServiceHandlerWithBlobs(ctx, idx, rhiza, nil, nil)
+}
+
+func artifactServiceHandlerWithBlobs(
+	ctx context.Context,
+	idx *revisionStore,
+	rhiza *rhizaStore,
+	blobHandler http.Handler,
+	verifyBlob func(context.Context, string, string) (int64, error),
+) (http.Handler, *artifactReleaseStore, error) {
 	uploadLimits, err := revisionUploadRuntimeLimitsFromEnv()
 	if err != nil {
 		return nil, nil, err
@@ -22,6 +32,10 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 	}
 	artifacts := artifactStore{index: idx}
 	releases, err := newArtifactReleaseStore(ctx, artifacts, rhiza)
+	if err != nil {
+		return nil, nil, err
+	}
+	collections, err := newArtifactCollectionStore(ctx, rhiza)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -134,6 +148,37 @@ func artifactServiceHandler(ctx context.Context, idx *revisionStore, rhiza *rhiz
 			}
 			return out, nil
 		},
+		UpsertCollection: func(ctx context.Context, ws, col string, blobEnabled bool) (ArtifactCollectionView, error) {
+			v, e := collections.UpsertCollection(ctx, ws, col, blobEnabled)
+			return v, translate(e)
+		},
+		GetCollection: func(ctx context.Context, ws, col string) (ArtifactCollectionView, error) {
+			v, e := collections.GetCollection(ctx, ws, col)
+			return v, translate(e)
+		},
+		ListCollections: func(ctx context.Context, ws, cursor string, limit int) (ArtifactCollectionListPage, error) {
+			after, e := openArtifactListCursor(ctx, idx, "collections", ws, "_", cursor)
+			if e != nil {
+				return ArtifactCollectionListPage{}, translate(e)
+			}
+			items, next, e := collections.ListCollections(ctx, ws, after, limit)
+			if e != nil {
+				return ArtifactCollectionListPage{}, translate(e)
+			}
+			if next != "" {
+				next, e = sealArtifactListCursor(ctx, idx, "collections", ws, "_", next)
+				if e != nil {
+					return ArtifactCollectionListPage{}, translate(e)
+				}
+			}
+			return ArtifactCollectionListPage{Collections: items, NextCursor: next}, nil
+		},
+		IsBlobEnabled: func(ctx context.Context, ws, col string) (bool, error) {
+			ok, e := collections.IsBlobEnabled(ctx, ws, col)
+			return ok, translate(e)
+		},
+		VerifyBlob: verifyBlob,
+		ServeBlob:  blobHandler,
 	}, idx.revisionBodyLimit(), uploadLimits), releases, nil
 }
 

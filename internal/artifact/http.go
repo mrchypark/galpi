@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,34 @@ type ArtifactHTTPCallbacks struct {
 	ReadActive        func(context.Context, string, string) (ArtifactReleaseActivation, error)
 	Activate          func(context.Context, string, string, string, int64, string) (ArtifactReleaseActivation, error)
 	History           func(context.Context, string, string, string, int) (ArtifactReleaseHistoryPage, error)
+	UpsertCollection  func(context.Context, string, string, bool) (ArtifactCollectionView, error)
+	GetCollection     func(context.Context, string, string) (ArtifactCollectionView, error)
+	ListCollections   func(context.Context, string, string, int) (ArtifactCollectionListPage, error)
+	IsBlobEnabled     func(context.Context, string, string) (bool, error)
+	VerifyBlob        func(context.Context, string, string) (int64, error)
+	ServeBlob         http.Handler
+}
+
+// ArtifactBlobRefWrite is the JSON payload accepted by PUT .../artifacts/{name}
+// on blob-enabled collections to commit an artifact revision referencing an
+// already-uploaded workspace blob by SHA-256 hash.
+type ArtifactBlobRefWrite struct {
+	Parent      string         `json:"parent,omitempty"`
+	Operation   string         `json:"operation"`
+	Action      string         `json:"action,omitempty"`
+	Actor       string         `json:"actor,omitempty"`
+	BlobHash    string         `json:"blob_hash"`
+	ContentType string         `json:"content_type,omitempty"`
+	Filename    string         `json:"filename,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+}
+
+type artifactBlobManifest struct {
+	BlobHash    string         `json:"blob_hash"`
+	Size        int64          `json:"size"`
+	ContentType string         `json:"content_type,omitempty"`
+	Filename    string         `json:"filename,omitempty"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
 }
 
 type ArtifactWrite struct {
@@ -109,12 +138,26 @@ func (h artifactHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ambiguous request target", 400)
 		return
 	}
+	if ws, ok := artifactCollectionsRootPath(r.URL.Path); ok {
+		if r.Method == http.MethodGet {
+			h.listCollections(w, r, ws)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
 	ws, col, p, ok := artifactHTTPPath(r.URL.Path)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 	switch {
+	case len(p) == 0 && r.Method == http.MethodPut:
+		h.upsertCollection(w, r, ws, col)
+	case len(p) == 0 && r.Method == http.MethodGet:
+		h.getCollection(w, r, ws, col)
+	case len(p) >= 1 && p[0] == "blobs":
+		h.serveCollectionBlob(w, r, ws, col, p[1:])
 	case r.Method == http.MethodGet && len(p) == 1 && p[0] == "artifacts":
 		h.list(w, r, ws, col)
 	case r.Method == http.MethodPut && len(p) == 2 && p[0] == "artifacts":
@@ -142,6 +185,18 @@ func (h artifactHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func artifactCollectionsRootPath(path string) (string, bool) {
+	tail, ok := strings.CutPrefix(path, artifactHTTPPrefix)
+	if !ok {
+		return "", false
+	}
+	p := strings.Split(tail, "/")
+	if len(p) != 2 || p[1] != "collections" || !artifactHTTPID(p[0]) {
+		return "", false
+	}
+	return p[0], true
 }
 
 func artifactHTTPPath(path string) (string, string, []string, bool) {
@@ -188,9 +243,96 @@ func (h artifactHTTPHandler) list(w http.ResponseWriter, r *http.Request, ws, co
 	}
 	h.json(w, out)
 }
+func (h artifactHTTPHandler) listCollections(w http.ResponseWriter, r *http.Request, ws string) {
+	if h.callbacks.ListCollections == nil {
+		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !artifactHTTPNoBody(w, r) {
+		return
+	}
+	c, n, ok := artifactHTTPPage(w, r)
+	if !ok {
+		return
+	}
+	out, e := h.callbacks.ListCollections(r.Context(), ws, c, n)
+	if !artifactHTTPResult(w, e) {
+		return
+	}
+	if out.Collections == nil {
+		out.Collections = []ArtifactCollectionView{}
+	}
+	h.json(w, out)
+}
+
+func (h artifactHTTPHandler) upsertCollection(w http.ResponseWriter, r *http.Request, ws, col string) {
+	if h.callbacks.UpsertCollection == nil {
+		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !artifactHTTPJSONRequest(w, r) || !artifactHTTPNoQuery(w, r) {
+		return
+	}
+	var in struct {
+		BlobEnabled bool `json:"blob_enabled"`
+	}
+	if !artifactHTTPDecode(w, r, artifactHTTPMetadataEnvelope, &in) {
+		return
+	}
+	out, e := h.callbacks.UpsertCollection(r.Context(), ws, col, in.BlobEnabled)
+	if !artifactHTTPResult(w, e) {
+		return
+	}
+	h.json(w, out)
+}
+
+func (h artifactHTTPHandler) getCollection(w http.ResponseWriter, r *http.Request, ws, col string) {
+	if h.callbacks.GetCollection == nil {
+		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if !artifactHTTPNoBody(w, r) || !artifactHTTPNoQuery(w, r) {
+		return
+	}
+	out, e := h.callbacks.GetCollection(r.Context(), ws, col)
+	if !artifactHTTPResult(w, e) {
+		return
+	}
+	h.json(w, out)
+}
+
+func (h artifactHTTPHandler) serveCollectionBlob(w http.ResponseWriter, r *http.Request, ws, col string, rest []string) {
+	if h.callbacks.IsBlobEnabled == nil || h.callbacks.ServeBlob == nil {
+		http.Error(w, "blob backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	enabled, err := h.callbacks.IsBlobEnabled(r.Context(), ws, col)
+	if !artifactHTTPResult(w, err) {
+		return
+	}
+	if !enabled {
+		http.Error(w, "blob support is not enabled for this collection", http.StatusConflict)
+		return
+	}
+	rewritten := blobHTTPPrefix + ws
+	if len(rest) > 0 {
+		rewritten += "/" + strings.Join(rest, "/")
+	}
+	cloned := r.Clone(r.Context())
+	u := *r.URL
+	u.Path = rewritten
+	u.RawPath = ""
+	cloned.URL = &u
+	h.callbacks.ServeBlob.ServeHTTP(w, cloned)
+}
+
 func (h artifactHTTPHandler) write(w http.ResponseWriter, r *http.Request, ws, col, name string) {
 	if h.callbacks.WriteArtifact == nil {
 		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mediaType == "application/json" {
+		h.writeBlobRef(w, r, ws, col, name)
 		return
 	}
 	if !artifactHTTPMultipartRequest(w, r) || !artifactHTTPNoQuery(w, r) {
@@ -227,6 +369,69 @@ func (h artifactHTTPHandler) write(w http.ResponseWriter, r *http.Request, ws, c
 	}
 	h.json(w, map[string]string{"revision": id})
 }
+
+func (h artifactHTTPHandler) writeBlobRef(w http.ResponseWriter, r *http.Request, ws, col, name string) {
+	if !artifactHTTPJSONRequest(w, r) || !artifactHTTPNoQuery(w, r) {
+		return
+	}
+	if h.callbacks.IsBlobEnabled == nil || h.callbacks.VerifyBlob == nil {
+		http.Error(w, "blob backend unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var in ArtifactBlobRefWrite
+	if !artifactHTTPDecode(w, r, 64<<10, &in) {
+		return
+	}
+	if !artifactHTTPRevision(in.Parent) || !artifactHTTPID(in.Operation) || !validRevisionHash(in.BlobHash) {
+		http.Error(w, "invalid blob reference write", http.StatusBadRequest)
+		return
+	}
+	if in.Action == "" {
+		in.Action = "artifact.write"
+	}
+	enabled, err := h.callbacks.IsBlobEnabled(r.Context(), ws, col)
+	if !artifactHTTPResult(w, err) {
+		return
+	}
+	if !enabled {
+		http.Error(w, "blob support is not enabled for this collection", http.StatusConflict)
+		return
+	}
+	size, err := h.callbacks.VerifyBlob(r.Context(), ws, in.BlobHash)
+	if errors.Is(err, errBlobNotFound) {
+		http.Error(w, "referenced blob not found", http.StatusNotFound)
+		return
+	}
+	if !artifactHTTPResult(w, err) {
+		return
+	}
+	manifestBytes, err := json.Marshal(artifactBlobManifest{
+		BlobHash:    in.BlobHash,
+		Size:        size,
+		ContentType: in.ContentType,
+		Filename:    in.Filename,
+		Metadata:    in.Metadata,
+	})
+	if err != nil {
+		http.Error(w, "encode blob manifest", http.StatusInternalServerError)
+		return
+	}
+	id, e := h.callbacks.WriteArtifact(r.Context(), ws, col, name, ArtifactWrite{
+		Parent:    in.Parent,
+		Operation: in.Operation,
+		Action:    in.Action,
+		Actor:     in.Actor,
+	}, bytes.NewReader(manifestBytes))
+	if !artifactHTTPResult(w, e) {
+		return
+	}
+	if !artifactHTTPRevision(id) || id == "" {
+		http.Error(w, "invalid artifact result", http.StatusBadGateway)
+		return
+	}
+	h.json(w, map[string]string{"revision": id, "blob_hash": in.BlobHash})
+}
+
 func (h artifactHTTPHandler) read(w http.ResponseWriter, r *http.Request, ws, col, name, id string) {
 	if h.callbacks.ReadArtifact == nil {
 		http.Error(w, "artifact backend unavailable", http.StatusServiceUnavailable)

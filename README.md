@@ -28,7 +28,10 @@ API root:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `PUT` | `/artifacts/{name}` | Write JSON metadata and a binary body as multipart/form-data. |
+| `GET` | `/api/v1/artifact/workspaces/{workspace}/collections` | List explicitly registered collections in a workspace. |
+| `PUT` / `GET` | *(collection root)* | Register/configure a collection (`{"blob_enabled": true\|false}`) or read its configuration. Unregistered collections default to `blob_enabled: false`. |
+| `POST` / `GET` | `/blobs`, `/blobs/{sha256}`, `/blobs/{sha256}/download-url`, `/blobs/uploads...` | Collection-scoped raw blob upload/download (requires `blob_enabled: true`; returns `409` otherwise). |
+| `PUT` | `/artifacts/{name}` | Write JSON metadata and a binary body as `multipart/form-data`, or commit a verified `blob_hash` reference as `application/json` (requires `blob_enabled: true`). |
 | `GET` | `/artifacts`, `/artifacts/{name}/head`, `/artifacts/{name}/versions` | List artifacts or read revision metadata. |
 | `GET` | `/artifacts/{name}/revisions/{revision}` | Read an artifact body. |
 | `POST` / `GET` | `/releases`, `/releases/{id}` | Create, list, or read immutable releases. |

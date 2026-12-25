@@ -112,15 +112,21 @@ func runArtifactService(ctx context.Context, started time.Time, store *rhizaStor
 	if err != nil {
 		return err
 	}
-	handler, releases, err := artifactServiceHandler(ctx, index, store)
-	if err != nil {
-		return err
-	}
 	blobHandler, err := newBlobHTTPHandler(index.objects)
 	if err != nil {
 		return err
 	}
 	defer blobHandler.Close()
+	var verifyBlob func(context.Context, string, string) (int64, error)
+	if statter, ok := blobHandler.(interface {
+		statBlob(context.Context, string, string) (int64, error)
+	}); ok {
+		verifyBlob = statter.statBlob
+	}
+	handler, releases, err := artifactServiceHandlerWithBlobs(ctx, index, store, blobHandler, verifyBlob)
+	if err != nil {
+		return err
+	}
 	api := http.NewServeMux()
 	api.Handle("/api/v1/blobs/", blobHandler)
 	api.Handle("/api/v1/maintenance/peers/", peerRecoveryHTTPHandler(index))
