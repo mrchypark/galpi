@@ -168,6 +168,56 @@ func (r managedRhizaRuntime) WatchTables(tables ...string) (<-chan uint64, func(
 	return watcher.WatchTables(tables...)
 }
 
+func (r managedRhizaRuntime) EphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	pub, ok := r.app.(interface {
+		EphemeralPublish(context.Context, string, []byte) error
+	})
+	if !ok {
+		return errors.New("managed rhiza runtime does not support EphemeralPublish")
+	}
+	return pub.EphemeralPublish(ctx, topic, payload)
+}
+
+func (r managedRhizaRuntime) EphemeralSubscribe(topic string) (<-chan []byte, func(), error) {
+	sub, ok := r.app.(interface {
+		EphemeralSubscribe(string) (<-chan []byte, func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("managed rhiza runtime does not support EphemeralSubscribe")
+	}
+	return sub.EphemeralSubscribe(topic)
+}
+
+func (r managedRhizaRuntime) EphemeralDrops() uint64 {
+	drops, ok := r.app.(interface {
+		EphemeralDrops() uint64
+	})
+	if !ok {
+		return 0
+	}
+	return drops.EphemeralDrops()
+}
+
+func (r managedRhizaRuntime) ObjectStoreStats() (rhiza.ObjectStoreStats, bool) {
+	stats, ok := r.app.(interface {
+		ObjectStoreStats() (rhiza.ObjectStoreStats, bool)
+	})
+	if !ok {
+		return rhiza.ObjectStoreStats{}, false
+	}
+	return stats.ObjectStoreStats()
+}
+
+func (r managedRhizaRuntime) SQLRetentionBarriers() rhiza.SQLRetentionBarrierStatus {
+	barriers, ok := r.app.(interface {
+		SQLRetentionBarriers() rhiza.SQLRetentionBarrierStatus
+	})
+	if !ok {
+		return rhiza.SQLRetentionBarrierStatus{}
+	}
+	return barriers.SQLRetentionBarriers()
+}
+
 func (r managedRhizaRuntime) Close() error {
 	return r.app.Close()
 }
@@ -188,6 +238,8 @@ type rhizaStore struct {
 	referenceAuditMu        sync.Mutex
 	referenceAuditValid     bool
 	referenceAuditEpoch     int64
+	referenceAuditStop      func()
+	referenceAuditWatchOnce sync.Once
 }
 
 func (s *rhizaStore) usableResolution(result rhiza.ResolveExecuteResult) bool {
@@ -203,6 +255,64 @@ func (s *rhizaStore) readConsistency() string {
 		return rhiza.ConsistencyLinearizable
 	}
 	return rhiza.ConsistencyLocal
+}
+
+// queryImmutable performs a two-phase read for immutable rows (such as
+// content-addressed revisions and immutable release manifests): it first
+// queries local SQLite with ConsistencyLocal to avoid a ReadIndex quorum
+// roundtrip on cache hits, and falls back to s.readConsistency()
+// (ConsistencyLinearizable in HA) only when the local read misses or fails.
+func (s *rhizaStore) queryImmutable(ctx context.Context, sql string, args ...any) (rhiza.QueryResponse, error) {
+	if s == nil || s.db == nil {
+		return rhiza.QueryResponse{}, errors.New("rhiza store is not open")
+	}
+	localResp, localErr := s.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         sql,
+		Args:        args,
+		Consistency: rhiza.ConsistencyLocal,
+	})
+	if localErr == nil && len(localResp.Rows) > 0 {
+		return localResp, nil
+	}
+	consistency := s.readConsistency()
+	if consistency == rhiza.ConsistencyLocal {
+		return localResp, localErr
+	}
+	return s.db.Query(ctx, rhiza.QueryRequest{
+		SQL:         sql,
+		Args:        args,
+		Consistency: consistency,
+	})
+}
+
+// ensureReferenceAuditWatch subscribes to reference-bearing tables via
+// zero-consensus WatchTables so local referenceAuditValid is invalidated
+// immediately when any peer updates those tables.
+func (s *rhizaStore) ensureReferenceAuditWatch() {
+	if s == nil || s.db == nil {
+		return
+	}
+	s.referenceAuditWatchOnce.Do(func() {
+		ch, stop, err := s.WatchTables(
+			"galpi_generation_reference_index",
+			"galpi_revision_history",
+			"galpi_artifact_release",
+			"galpi_upload_generation",
+		)
+		if err != nil {
+			return
+		}
+		s.referenceAuditMu.Lock()
+		s.referenceAuditStop = stop
+		s.referenceAuditMu.Unlock()
+		go func() {
+			for range ch {
+				s.referenceAuditMu.Lock()
+				s.referenceAuditValid = false
+				s.referenceAuditMu.Unlock()
+			}
+		}()
+	})
 }
 
 // CheckQuorum verifies readiness. Non-local stores use a linearizable read as
@@ -743,6 +853,81 @@ func (s *rhizaStore) WatchTables(tables ...string) (<-chan uint64, func(), error
 	return watcher.WatchTables(tables...)
 }
 
+// EphemeralPublish delivers a best-effort, non-replicated message on topic to
+// local subscribers and active peers over the existing QUIC peer pool without
+// consensus, QLog, SQLite, or object-store traffic.
+func (s *rhizaStore) EphemeralPublish(ctx context.Context, topic string, payload []byte) error {
+	if s == nil || s.db == nil {
+		return errors.New("rhiza store is not open")
+	}
+	pub, ok := s.db.(interface {
+		EphemeralPublish(context.Context, string, []byte) error
+	})
+	if !ok {
+		return errors.New("rhiza runtime does not support EphemeralPublish")
+	}
+	return pub.EphemeralPublish(ctx, topic, payload)
+}
+
+// EphemeralSubscribe subscribes to best-effort, non-replicated messages on
+// topic delivered locally or from peers over QUIC.
+func (s *rhizaStore) EphemeralSubscribe(topic string) (<-chan []byte, func(), error) {
+	if s == nil || s.db == nil {
+		return nil, nil, errors.New("rhiza store is not open")
+	}
+	sub, ok := s.db.(interface {
+		EphemeralSubscribe(string) (<-chan []byte, func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("rhiza runtime does not support EphemeralSubscribe")
+	}
+	return sub.EphemeralSubscribe(topic)
+}
+
+// EphemeralDrops reports ephemeral messages dropped due to full subscriber buffers.
+func (s *rhizaStore) EphemeralDrops() (uint64, bool) {
+	if s == nil || s.db == nil {
+		return 0, false
+	}
+	drops, ok := s.db.(interface {
+		EphemeralDrops() uint64
+	})
+	if !ok {
+		return 0, false
+	}
+	return drops.EphemeralDrops(), true
+}
+
+// ObjectStoreStats returns Rhiza's internal object-store counters when
+// available on the backing runtime.
+func (s *rhizaStore) ObjectStoreStats() (rhiza.ObjectStoreStats, bool) {
+	if s == nil || s.db == nil {
+		return rhiza.ObjectStoreStats{}, false
+	}
+	stats, ok := s.db.(interface {
+		ObjectStoreStats() (rhiza.ObjectStoreStats, bool)
+	})
+	if !ok {
+		return rhiza.ObjectStoreStats{}, false
+	}
+	return stats.ObjectStoreStats()
+}
+
+// SQLRetentionBarriers returns Rhiza's local SQL retention maintenance snapshot
+// when available on the backing runtime.
+func (s *rhizaStore) SQLRetentionBarriers() (rhiza.SQLRetentionBarrierStatus, bool) {
+	if s == nil || s.db == nil {
+		return rhiza.SQLRetentionBarrierStatus{}, false
+	}
+	barriers, ok := s.db.(interface {
+		SQLRetentionBarriers() rhiza.SQLRetentionBarrierStatus
+	})
+	if !ok {
+		return rhiza.SQLRetentionBarrierStatus{}, false
+	}
+	return barriers.SQLRetentionBarriers(), true
+}
+
 // hasSchemaObjects checks whether every named SQLite table, index, or trigger
 // already exists via a single read-only query, letting startup skip redundant
 // DDL consensus rounds on already-initialized clusters while keeping legacy
@@ -882,7 +1067,17 @@ func (s *rhizaStore) Put(ctx context.Context, id, value string) error {
 
 // Close releases the engine resources.
 func (s *rhizaStore) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	s.referenceAuditMu.Lock()
+	stop := s.referenceAuditStop
+	s.referenceAuditStop = nil
+	s.referenceAuditMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if s.db == nil {
 		return nil
 	}
 	return s.db.Close()

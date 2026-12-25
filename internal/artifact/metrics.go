@@ -23,6 +23,9 @@ type artifactMetrics struct {
 	metadataSuccess time.Time
 	metadataOK      bool
 	metadataHave    bool
+	metadataWatchOn bool
+	metadataDirty   atomic.Bool
+	metadataWatch   sync.Once
 	receipts        int64
 	pending         int64
 }
@@ -79,21 +82,76 @@ func (m *artifactMetrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if age >= 0 {
 		fmt.Fprintf(w, "# TYPE galpi_journal_receipts gauge\ngalpi_journal_receipts %d\n# TYPE galpi_outbox_pending gauge\ngalpi_outbox_pending %d\n", receipts, pending)
 	}
+	if m.store != nil {
+		if stats, ok := m.store.ObjectStoreStats(); ok {
+			fmt.Fprintf(w,
+				"# TYPE galpi_rhiza_objstore_uploads_total counter\ngalpi_rhiza_objstore_uploads_total %d\n"+
+					"# TYPE galpi_rhiza_objstore_gets_total counter\ngalpi_rhiza_objstore_gets_total %d\n"+
+					"# TYPE galpi_rhiza_objstore_failures_total counter\ngalpi_rhiza_objstore_failures_total %d\n"+
+					"# TYPE galpi_rhiza_objstore_bytes_uploaded_total counter\ngalpi_rhiza_objstore_bytes_uploaded_total %d\n"+
+					"# TYPE galpi_rhiza_objstore_bytes_downloaded_total counter\ngalpi_rhiza_objstore_bytes_downloaded_total %d\n"+
+					"# TYPE galpi_rhiza_objstore_http_5xx_total counter\ngalpi_rhiza_objstore_http_5xx_total %d\n",
+				stats.Uploads, stats.Gets, stats.Failures, stats.BytesUploaded, stats.BytesDownloaded, stats.HTTP5xx,
+			)
+		}
+		if barriers, ok := m.store.SQLRetentionBarriers(); ok {
+			pendingVal := 0
+			if barriers.QuorumCheckPending {
+				pendingVal = 1
+			}
+			fmt.Fprintf(w,
+				"# TYPE galpi_rhiza_retention_barrier_slot gauge\ngalpi_rhiza_retention_barrier_slot %d\n"+
+					"# TYPE galpi_rhiza_retention_barrier_attempts_total counter\ngalpi_rhiza_retention_barrier_attempts_total %d\n"+
+					"# TYPE galpi_rhiza_retention_barrier_completed_total counter\ngalpi_rhiza_retention_barrier_completed_total %d\n"+
+					"# TYPE galpi_rhiza_retention_barrier_errors_total counter\ngalpi_rhiza_retention_barrier_errors_total %d\n"+
+					"# TYPE galpi_rhiza_retention_quorum_pending gauge\ngalpi_rhiza_retention_quorum_pending %d\n",
+				barriers.LastTargetSlot, barriers.Attempts, barriers.Completed, barriers.Errors, pendingVal,
+			)
+		}
+		if drops, ok := m.store.EphemeralDrops(); ok {
+			fmt.Fprintf(w, "# TYPE galpi_rhiza_ephemeral_drops_total counter\ngalpi_rhiza_ephemeral_drops_total %d\n", drops)
+		}
+	}
 }
 
 const artifactMetadataStatsInterval = 30 * time.Second
 
+func (m *artifactMetrics) ensureMetadataWatch() {
+	if m.store == nil || m.store.db == nil {
+		return
+	}
+	m.metadataWatch.Do(func() {
+		ch, _, err := m.store.WatchTables("galpi_journal_receipt", "galpi_outbox")
+		if err != nil {
+			return
+		}
+		m.metadataWatchOn = true
+		go func() {
+			for range ch {
+				m.metadataDirty.Store(true)
+			}
+			// Channel closed (store closed): force refresh so metadata_stats_up reflects unavailability.
+			m.metadataDirty.Store(true)
+		}()
+	})
+}
+
 func (m *artifactMetrics) metadataStats(requestCtx context.Context) (int64, int64, int, float64) {
 	m.metadataMu.Lock()
 	defer m.metadataMu.Unlock()
-	if !m.metadataAt.IsZero() && time.Since(m.metadataAt) < artifactMetadataStatsInterval {
+	m.ensureMetadataWatch()
+	if !m.metadataDirty.Load() && !m.metadataAt.IsZero() && time.Since(m.metadataAt) < artifactMetadataStatsInterval {
 		return m.metadataResult()
 	}
+	m.metadataDirty.Store(false)
 	m.metadataAt = time.Now()
 	m.metadataOK = false
 	if m.store != nil && m.store.db != nil {
 		ctx, cancel := context.WithTimeout(requestCtx, 2*time.Second)
-		rows, err := m.store.db.Query(ctx, rhiza.QueryRequest{SQL: "SELECT (SELECT COUNT(*) FROM galpi_journal_receipt), (SELECT COUNT(*) FROM galpi_outbox WHERE status='pending')", Consistency: m.store.readConsistency()})
+		rows, err := m.store.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         "SELECT (SELECT COUNT(*) FROM galpi_journal_receipt), (SELECT COUNT(*) FROM galpi_outbox WHERE status='pending')",
+			Consistency: rhiza.ConsistencyLocal,
+		})
 		cancel()
 		if err == nil && len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 {
 			receipts, ok1 := rows.Rows[0][0].(int64)

@@ -1,8 +1,12 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +112,128 @@ func TestRhizaWatchTipAndWatchTables(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for WatchTables wakeup on galpi_core")
+	}
+}
+
+func TestRhizaEphemeralPubSubAndMetrics(t *testing.T) {
+	ctx := context.Background()
+	store, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. EphemeralPublish / EphemeralSubscribe / EphemeralDrops
+	subCh, stopSub, err := store.EphemeralSubscribe("galpi.hint")
+	if err != nil {
+		t.Fatalf("EphemeralSubscribe failed: %v", err)
+	}
+	defer stopSub()
+
+	wantPayload := []byte("cache-warm-hint")
+	if err := store.EphemeralPublish(ctx, "galpi.hint", wantPayload); err != nil {
+		t.Fatalf("EphemeralPublish failed: %v", err)
+	}
+	select {
+	case got := <-subCh:
+		if !bytes.Equal(got, wantPayload) {
+			t.Fatalf("ephemeral payload = %q, want %q", got, wantPayload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ephemeral message")
+	}
+	if _, ok := store.EphemeralDrops(); !ok {
+		t.Fatal("expected EphemeralDrops to be supported on direct runtime")
+	}
+
+	// 2. /metrics exposes WatchTables-backed local counts + Rhiza retention & ephemeral gauges
+	if err := ensureJournalReceipts(ctx, store); err != nil {
+		t.Fatalf("ensureJournalReceipts: %v", err)
+	}
+	metrics := &artifactMetrics{startup: 50 * time.Millisecond, store: store}
+	rec := httptest.NewRecorder()
+	metrics.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"galpi_journal_receipts 0",
+		"galpi_outbox_pending 0",
+		"galpi_rhiza_retention_barrier_slot ",
+		"galpi_rhiza_ephemeral_drops_total 0",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q in:\n%s", want, body)
+		}
+	}
+	if !metrics.metadataWatchOn {
+		t.Fatal("expected WatchTables metadata watcher to be active")
+	}
+
+	// Write a receipt and verify WatchTables marks metrics dirty and refreshes count
+	if err := recordJournalReceipt(ctx, store, "rev", "0123456789abcdef0123456789abcdef", []byte("payload")); err != nil {
+		t.Fatalf("recordJournalReceipt: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !metrics.metadataDirty.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !metrics.metadataDirty.Load() {
+		t.Fatal("expected WatchTables to mark metadataDirty after galpi_journal_receipt insert")
+	}
+	rec2 := httptest.NewRecorder()
+	metrics.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec2.Body.String(), "galpi_journal_receipts 1") {
+		t.Fatalf("expected refreshed galpi_journal_receipts 1, got:\n%s", rec2.Body.String())
+	}
+}
+
+type queryRecordingRuntime struct {
+	rhizaRuntime
+	consistencies []string
+	localMiss     bool
+}
+
+func (q *queryRecordingRuntime) Query(ctx context.Context, req rhiza.QueryRequest) (rhiza.QueryResponse, error) {
+	q.consistencies = append(q.consistencies, req.Consistency)
+	if q.localMiss && req.Consistency == rhiza.ConsistencyLocal {
+		return rhiza.QueryResponse{}, nil
+	}
+	return q.rhizaRuntime.Query(ctx, req)
+}
+
+func TestQueryImmutableTwoPhaseLocalThenLinearizable(t *testing.T) {
+	ctx := context.Background()
+	store, err := openRhizaStore(ctx, filepath.Join(t.TempDir(), "rhiza"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.Put(ctx, "immutable-k", "immutable-v"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate HA mode (local=false): local hit should avoid ConsistencyLinearizable
+	rec := &queryRecordingRuntime{rhizaRuntime: store.db}
+	haStore := &rhizaStore{db: rec, local: false}
+	resp, err := haStore.queryImmutable(ctx, "SELECT value FROM galpi_core WHERE id=?", "immutable-k")
+	if err != nil || len(resp.Rows) != 1 {
+		t.Fatalf("local hit failed: rows=%v err=%v", resp.Rows, err)
+	}
+	if len(rec.consistencies) != 1 || rec.consistencies[0] != rhiza.ConsistencyLocal {
+		t.Fatalf("expected single ConsistencyLocal query on hit, got %v", rec.consistencies)
+	}
+
+	// Local miss in HA mode should fall back to ConsistencyLinearizable
+	rec.consistencies = nil
+	rec.localMiss = true
+	resp, err = haStore.queryImmutable(ctx, "SELECT value FROM galpi_core WHERE id=?", "immutable-k")
+	if err != nil || len(resp.Rows) != 1 {
+		t.Fatalf("linearizable fallback failed: rows=%v err=%v", resp.Rows, err)
+	}
+	if len(rec.consistencies) != 2 || rec.consistencies[0] != rhiza.ConsistencyLocal || rec.consistencies[1] != rhiza.ConsistencyLinearizable {
+		t.Fatalf("expected [local, linearizable] fallback on miss, got %v", rec.consistencies)
 	}
 }
