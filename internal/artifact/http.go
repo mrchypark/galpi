@@ -120,7 +120,7 @@ func newArtifactHTTPHandlerWithRuntimeLimits(callbacks ArtifactHTTPCallbacks, bo
 	if limits.Timeout <= 0 || limits.Timeout > maxRevisionUploadTimeout || limits.Concurrency < 1 || limits.Concurrency > maxRevisionUploadConcurrency {
 		limits = revisionUploadRuntimeLimits{Timeout: defaultRevisionUploadTimeout, Concurrency: defaultRevisionUploadConcurrency}
 	}
-	return artifactHTTPHandler{callbacks: callbacks, bodyLimit: bodyLimit, readBodyLimit: artifactHTTPMaxConfiguredBody, uploadTimeout: limits.Timeout, uploadSlots: make(chan struct{}, limits.Concurrency), readSlots: make(chan struct{}, 2)}
+	return artifactHTTPHandler{callbacks: callbacks, bodyLimit: bodyLimit, readBodyLimit: artifactHTTPMaxConfiguredBody, uploadTimeout: limits.Timeout, uploadSlots: make(chan struct{}, limits.Concurrency), readSlots: make(chan struct{}, 64)}
 }
 
 type artifactHTTPHandler struct {

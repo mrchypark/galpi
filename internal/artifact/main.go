@@ -272,7 +272,5 @@ func artifactReady(ctx context.Context, store *rhizaStore, index *revisionStore,
 	if releases == nil {
 		return errors.New("artifact release index is not open")
 	}
-	releases.mu.Lock()
-	defer releases.mu.Unlock()
-	return releases.ready(ctx)
+	return releases.ensureReadyForRead(ctx)
 }

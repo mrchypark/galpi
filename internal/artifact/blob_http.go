@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,7 +22,7 @@ import (
 )
 
 const blobHTTPPrefix = "/api/v1/blobs/workspaces/"
-const blobUploadConcurrency = 2
+const blobUploadConcurrency = 16
 const blobUploadReadTimeout = 30 * time.Minute
 
 var errBlobNotFound = errors.New("blob not found")
@@ -37,6 +38,8 @@ type blobHTTPHandler struct {
 	readLimit      int64
 	slots          chan struct{}
 	cache          *blobCache
+	memCache       *memLRU
+	downloadFlight singleflightGroup[[]byte]
 	reaperCancel   context.CancelFunc
 	reaperDone     chan struct{}
 }
@@ -75,7 +78,7 @@ func newBlobHTTPHandler(objects revisionObjects) (interface {
 	if err != nil {
 		return nil, err
 	}
-	h := &blobHTTPHandler{store: store, transfer: transfer, transferConfig: transferConfig, limit: limit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency), cache: cache}
+	h := &blobHTTPHandler{store: store, transfer: transfer, transferConfig: transferConfig, limit: limit, readLimit: maxConfiguredBodyBytes, slots: make(chan struct{}, blobUploadConcurrency), cache: cache, memCache: defaultMemLRU()}
 	if transfer != nil && transferConfig.Direct {
 		h.presign, err = newBlobPresigner(store, transferConfig)
 		if err != nil {
@@ -116,6 +119,9 @@ func (h *blobHTTPHandler) Close() error {
 func (h *blobHTTPHandler) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
 	if h == nil || h.store == nil {
 		return 0, errors.New("blob store is not open")
+	}
+	if cached, ok := h.memCache.Get(workspace + "/" + hash); ok {
+		return int64(len(cached)), nil
 	}
 	if h.transfer != nil {
 		return h.transfer.statBlob(ctx, workspace, hash)
@@ -223,6 +229,13 @@ func (h *blobHTTPHandler) upload(w http.ResponseWriter, r *http.Request, workspa
 		blobStoreError(w, err)
 		return
 	}
+	if h.memCache != nil && size > 0 && size <= h.memCache.maxEntry {
+		if _, err := file.Seek(0, io.SeekStart); err == nil {
+			if data, err := io.ReadAll(io.LimitReader(file, size)); err == nil && int64(len(data)) == size {
+				h.memCache.Put(workspace+"/"+hash, data)
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("ETag", `"`+hash+`"`)
 	if created {
@@ -283,6 +296,15 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 		http.Error(w, "invalid blob request", http.StatusBadRequest)
 		return
 	}
+	if h.memCache != nil {
+		key := workspace + "/" + hash
+		if cached, ok := h.memCache.Get(key); ok {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("ETag", `"`+hash+`"`)
+			http.ServeContent(w, r, hash, time.Time{}, bytes.NewReader(cached))
+			return
+		}
+	}
 	if h.cache != nil {
 		if lease := h.cache.tryAcquire(workspace + "/" + hash); lease != nil {
 			defer lease.Close()
@@ -300,6 +322,42 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 		}
 		if size > h.readLimit {
 			h.streamLargeBlob(w, r, workspace, hash, size)
+			return
+		}
+	}
+	if h.memCache != nil {
+		key := workspace + "/" + hash
+		data, err := h.downloadFlight.Do(key, func() ([]byte, error) {
+			if cached, ok := h.memCache.Get(key); ok {
+				return cached, nil
+			}
+			lease, err := h.cachedBlob(r.Context(), workspace, hash)
+			if err != nil {
+				return nil, err
+			}
+			defer lease.Close()
+			info, statErr := lease.file.Stat()
+			if statErr != nil || info.Size() <= 0 || info.Size() > h.memCache.maxEntry {
+				return nil, nil
+			}
+			if _, seekErr := lease.file.Seek(0, io.SeekStart); seekErr != nil {
+				return nil, nil
+			}
+			b, readErr := io.ReadAll(io.LimitReader(lease.file, info.Size()))
+			if readErr != nil || int64(len(b)) != info.Size() {
+				return nil, nil
+			}
+			h.memCache.Put(key, b)
+			return b, nil
+		})
+		if err != nil {
+			blobStoreError(w, err)
+			return
+		}
+		if data != nil {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("ETag", `"`+hash+`"`)
+			http.ServeContent(w, r, hash, time.Time{}, bytes.NewReader(data))
 			return
 		}
 	}

@@ -44,7 +44,9 @@ type artifactReleaseStore struct {
 	index                   *rhizaStore
 	objects                 revisionObjects
 	nodeID                  string
-	mu                      sync.Mutex
+	mu                      sync.RWMutex
+	releaseCache            *memLRU
+	readFlight              singleflightGroup[artifactReleaseManifest]
 	uncertain               error
 	pending                 *pendingArtifactRelease
 	pendingExecutionStarted bool
@@ -78,7 +80,7 @@ func newArtifactReleaseStore(ctx context.Context, artifacts artifactStore, index
 	if nodeID == "" {
 		nodeID = rhizaNodeID
 	}
-	s := &artifactReleaseStore{artifacts: artifacts, index: index, objects: revisions.objects, nodeID: nodeID, execute: index.db.Execute, resolve: index.db.ResolveExecute}
+	s := &artifactReleaseStore{artifacts: artifacts, index: index, objects: revisions.objects, nodeID: nodeID, releaseCache: defaultMemLRU(), execute: index.db.Execute, resolve: index.db.ResolveExecute}
 	if ok, err := index.hasSchemaObjects(ctx,
 		"galpi_artifact_release",
 		"galpi_artifact_release_active",
@@ -392,32 +394,58 @@ func (s *artifactReleaseStore) confirmAndMarkResolved(ctx context.Context, pendi
 	return errRevisionConflict
 }
 
+func (s *artifactReleaseStore) ensureReadyForRead(ctx context.Context) error {
+	s.mu.RLock()
+	uncertain := s.uncertain
+	s.mu.RUnlock()
+	if uncertain == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ready(ctx)
+}
+
 // ReadRelease returns a scoped immutable release manifest.
 func (s *artifactReleaseStore) ReadRelease(ctx context.Context, workspace, collection, id string) (artifactReleaseManifest, error) {
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) || !validArtifactReleaseID(id) {
 		return artifactReleaseManifest{}, errors.New("invalid artifact release scope")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.ensureReadyForRead(ctx); err != nil {
 		return artifactReleaseManifest{}, err
 	}
-	rows, err := s.index.queryImmutable(ctx, `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, workspace, collection, id)
-	if err != nil {
-		return artifactReleaseManifest{}, err
+	cacheKey := workspace + "\x00" + collection + "\x00" + id
+	if cached, ok := s.releaseCache.Get(cacheKey); ok {
+		var release artifactReleaseManifest
+		if json.Unmarshal(cached, &release) == nil && release.ID == id && release.Workspace == workspace && release.Collection == collection {
+			return release, nil
+		}
 	}
-	if len(rows.Rows) == 0 {
-		return artifactReleaseManifest{}, errRevisionNotFound
-	}
-	if len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 {
-		return artifactReleaseManifest{}, errors.New("invalid artifact release record")
-	}
-	raw, ok := rows.Rows[0][0].(string)
-	var release artifactReleaseManifest
-	if !ok || json.Unmarshal([]byte(raw), &release) != nil || release.ID != id || release.Workspace != workspace || release.Collection != collection {
-		return artifactReleaseManifest{}, errors.New("invalid artifact release record")
-	}
-	return release, nil
+	return s.readFlight.Do(cacheKey, func() (artifactReleaseManifest, error) {
+		if cached, ok := s.releaseCache.Get(cacheKey); ok {
+			var release artifactReleaseManifest
+			if json.Unmarshal(cached, &release) == nil && release.ID == id && release.Workspace == workspace && release.Collection == collection {
+				return release, nil
+			}
+		}
+		rows, err := s.index.queryImmutable(ctx, `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, workspace, collection, id)
+		if err != nil {
+			return artifactReleaseManifest{}, err
+		}
+		if len(rows.Rows) == 0 {
+			return artifactReleaseManifest{}, errRevisionNotFound
+		}
+		if len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 {
+			return artifactReleaseManifest{}, errors.New("invalid artifact release record")
+		}
+		raw, ok := rows.Rows[0][0].(string)
+		var release artifactReleaseManifest
+		if !ok || json.Unmarshal([]byte(raw), &release) != nil || release.ID != id || release.Workspace != workspace || release.Collection != collection {
+			return artifactReleaseManifest{}, errors.New("invalid artifact release record")
+		}
+		s.releaseCache.Put(cacheKey, []byte(raw))
+		return release, nil
+	})
 }
 
 // ListReleaseIDs returns immutable release IDs in lexical order. It does not
@@ -426,9 +454,7 @@ func (s *artifactReleaseStore) ListReleaseIDs(ctx context.Context, workspace, co
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) || (cursor != "" && !validArtifactReleaseID(cursor)) || limit < 1 || limit > 100 {
 		return nil, "", errors.New("invalid artifact release list")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.ensureReadyForRead(ctx); err != nil {
 		return nil, "", err
 	}
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT id FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id>? ORDER BY id LIMIT ?`, Args: []any{workspace, collection, cursor, limit + 1}, Consistency: s.index.readConsistency()})
@@ -458,9 +484,7 @@ func (s *artifactReleaseStore) ActiveRelease(ctx context.Context, workspace, col
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) {
 		return ArtifactReleaseActivation{}, errors.New("invalid artifact release scope")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.ensureReadyForRead(ctx); err != nil {
 		return ArtifactReleaseActivation{}, err
 	}
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT release_id, generation FROM galpi_artifact_release_active WHERE workspace=? AND collection=?`, Args: []any{workspace, collection}, Consistency: s.index.readConsistency()})
@@ -486,9 +510,7 @@ func (s *artifactReleaseStore) ActivationHistory(ctx context.Context, workspace,
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) {
 		return nil, errors.New("invalid artifact release scope")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.ensureReadyForRead(ctx); err != nil {
 		return nil, err
 	}
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT release_id, generation, operation FROM galpi_artifact_release_history WHERE workspace=? AND collection=? ORDER BY generation`, Args: []any{workspace, collection}, Consistency: s.index.readConsistency()})
@@ -516,9 +538,7 @@ func (s *artifactReleaseStore) ActivationHistoryPage(ctx context.Context, worksp
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) || after < 0 || limit < 1 || limit > 100 {
 		return nil, 0, errors.New("invalid artifact release history page")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.ready(ctx); err != nil {
+	if err := s.ensureReadyForRead(ctx); err != nil {
 		return nil, 0, err
 	}
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT release_id, generation, operation FROM galpi_artifact_release_history WHERE workspace=? AND collection=? AND generation > ? ORDER BY generation LIMIT ?`, Args: []any{workspace, collection, after, limit + 1}, Consistency: s.index.readConsistency()})
