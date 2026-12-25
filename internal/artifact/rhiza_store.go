@@ -148,6 +148,26 @@ func (r managedRhizaRuntime) MembershipStatus() (rhiza.MembershipStatus, error) 
 	return rhiza.MembershipStatus{}, errors.New("membership is managed by the Rhiza operator")
 }
 
+func (r managedRhizaRuntime) WatchTip() (<-chan uint64, func(), error) {
+	watcher, ok := r.app.(interface {
+		WatchTip() (<-chan uint64, func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("managed rhiza runtime does not support WatchTip")
+	}
+	return watcher.WatchTip()
+}
+
+func (r managedRhizaRuntime) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	watcher, ok := r.app.(interface {
+		WatchTables(tables ...string) (<-chan uint64, func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("managed rhiza runtime does not support WatchTables")
+	}
+	return watcher.WatchTables(tables...)
+}
+
 func (r managedRhizaRuntime) Close() error {
 	return r.app.Close()
 }
@@ -691,6 +711,36 @@ func (s *rhizaStore) waitReady(ctx context.Context) error {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+// WatchTip returns a zero-consensus coalescing channel emitting the latest
+// applied slot when backed by Rhiza v0.52+ direct or managed runtimes.
+func (s *rhizaStore) WatchTip() (<-chan uint64, func(), error) {
+	if s == nil || s.db == nil {
+		return nil, nil, errors.New("rhiza store is not open")
+	}
+	watcher, ok := s.db.(interface {
+		WatchTip() (<-chan uint64, func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("rhiza runtime does not support WatchTip")
+	}
+	return watcher.WatchTip()
+}
+
+// WatchTables returns a zero-consensus coalescing channel emitting the latest
+// applied slot whenever any named SQLite table is modified.
+func (s *rhizaStore) WatchTables(tables ...string) (<-chan uint64, func(), error) {
+	if s == nil || s.db == nil {
+		return nil, nil, errors.New("rhiza store is not open")
+	}
+	watcher, ok := s.db.(interface {
+		WatchTables(tables ...string) (<-chan uint64, func(), error)
+	})
+	if !ok {
+		return nil, nil, errors.New("rhiza runtime does not support WatchTables")
+	}
+	return watcher.WatchTables(tables...)
 }
 
 // hasSchemaObjects checks whether every named SQLite table, index, or trigger
