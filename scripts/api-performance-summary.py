@@ -12,19 +12,22 @@ ROUNDS = range(3)
 ITERATIONS = range(5)
 OPERATIONS = (
     "revision_write", "revision_update", "revision_retry", "revision_read", "operation_lookup",
-    "head", "versions", "artifact_list", "blob_write", "blob_retry",
-    "blob_read", "blob_range", "release_create", "release_read",
-    "release_activate", "rollback", "active", "history", "release_list",
+    "head", "versions", "artifact_list",
+    "blob_write", "blob_retry", "blob_read", "blob_range",
+    "collection_upsert", "collection_get", "collection_list",
+    "collection_blob_write", "collection_blob_read", "artifact_blob_ref_write",
+    "release_create", "release_read", "release_activate", "rollback", "active", "history", "release_list",
+    "metrics", "readyz",
 )
 MAIN_OPERATIONS = (
     "revision_write", "revision_update", "revision_read", "blob_write", "blob_read", "blob_range",
-    "release_activate", "rollback", "history",
+    "collection_blob_write", "artifact_blob_ref_write", "release_activate", "rollback", "history",
 )
 EXPECTED_STATUS = {operation: 200 for operation in OPERATIONS}
-EXPECTED_STATUS.update(blob_write=201, blob_range=206)
+EXPECTED_STATUS.update(blob_write=201, collection_blob_write=201, blob_range=206)
 BODY_OPERATIONS = {
     "revision_write", "revision_update", "revision_retry", "revision_read", "operation_lookup",
-    "blob_write", "blob_retry", "blob_read",
+    "blob_write", "blob_retry", "blob_read", "collection_blob_write", "collection_blob_read",
 }
 
 

@@ -128,6 +128,19 @@ func (w *apiPerformanceWorkload) Run(caseID string, size int, seed int, node int
 	observe("blob_read", next(1), int64(size), func() int { return w.readBlob(next(1), hash, hash, int64(size), "") })
 	observe("blob_range", next(2), 65536, func() int { return w.readBlob(next(2), hash, rangeHash, 65536, "bytes=0-65535") })
 
+	colName := "assets"
+	colPayload := make([]byte, size)
+	copy(colPayload, payload)
+	colPayload[0] ^= 0xff
+	colDigest := sha256.Sum256(colPayload)
+	colHash := hex.EncodeToString(colDigest[:])
+	observe("collection_upsert", next(0), 0, func() int { return w.upsertCollection(next(0), colName, true) })
+	observe("collection_get", next(1), 0, func() int { return w.getCollection(next(1), colName, true) })
+	observe("collection_list", next(2), 0, func() int { return w.listCollections(next(2), colName) })
+	observe("collection_blob_write", next(0), int64(size), func() int { return w.writeCollectionBlob(next(0), colName, colPayload, colHash, http.StatusCreated) })
+	observe("collection_blob_read", next(1), int64(size), func() int { return w.readCollectionBlob(next(1), colName, colHash, colHash, int64(size)) })
+	observe("artifact_blob_ref_write", next(2), 0, func() int { return w.writeBlobRef(next(2), colName, name, "blobref."+caseID, colHash) })
+
 	observe("release_create", next(0), 0, func() int {
 		return w.createRelease(next(0), ArtifactReleaseView{ID: releaseID, References: []ArtifactReleaseReference{{Name: name, Revision: updatedRevision}}})
 	})
@@ -153,6 +166,8 @@ func (w *apiPerformanceWorkload) Run(caseID string, size int, seed int, node int
 	observe("active", next(1), 0, func() int { return w.active(next(1), "baseline", w.generation) })
 	observe("history", next(2), 0, func() int { return w.history(next(2), releaseID, activated, w.generation) })
 	observe("release_list", next(0), 0, func() int { return w.releaseList(next(0), releaseID) })
+	observe("metrics", next(1), 0, func() int { return w.getPlain(next(1), "/metrics", "galpi_http_requests_total") })
+	observe("readyz", next(2), 0, func() int { return w.getPlain(next(2), "/readyz", "") })
 }
 
 func (w *apiPerformanceWorkload) request(node int, method, path string, body io.Reader, contentType string) *http.Request {
@@ -436,4 +451,108 @@ func containsPerformanceID(ids []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func (w *apiPerformanceWorkload) upsertCollection(node int, col string, blobEnabled bool) int {
+	raw, err := json.Marshal(map[string]bool{"blob_enabled": blobEnabled})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	response, status := w.response(w.request(node, http.MethodPut, artifactHTTPPrefix+"performance/collections/"+col, bytes.NewReader(raw), "application/json"), http.StatusOK)
+	var out ArtifactCollectionView
+	w.decodeAndClose(response, &out)
+	if out.Workspace != "performance" || out.Collection != col || out.BlobEnabled != blobEnabled {
+		w.t.Fatalf("collection upsert=%+v", out)
+	}
+	return status
+}
+
+func (w *apiPerformanceWorkload) getCollection(node int, col string, blobEnabled bool) int {
+	response, status := w.response(w.request(node, http.MethodGet, artifactHTTPPrefix+"performance/collections/"+col, nil, ""), http.StatusOK)
+	var out ArtifactCollectionView
+	w.decodeAndClose(response, &out)
+	if out.Workspace != "performance" || out.Collection != col || out.BlobEnabled != blobEnabled {
+		w.t.Fatalf("collection get=%+v", out)
+	}
+	return status
+}
+
+func (w *apiPerformanceWorkload) listCollections(node int, wantCol string) int {
+	response, status := w.response(w.request(node, http.MethodGet, artifactHTTPPrefix+"performance/collections?limit=100", nil, ""), http.StatusOK)
+	var out ArtifactCollectionListPage
+	w.decodeAndClose(response, &out)
+	found := false
+	for _, item := range out.Collections {
+		if item.Collection == wantCol {
+			found = true
+			break
+		}
+	}
+	if !found {
+		w.t.Fatalf("collection list=%+v missing %q", out, wantCol)
+	}
+	return status
+}
+
+func (w *apiPerformanceWorkload) writeCollectionBlob(node int, col string, payload []byte, wantHash string, wantStatus int) int {
+	response, status := w.response(w.request(node, http.MethodPost, artifactHTTPPrefix+"performance/collections/"+col+"/blobs", bytes.NewReader(payload), "application/octet-stream"), wantStatus)
+	var out struct {
+		SHA256 string `json:"sha256"`
+		Size   int64  `json:"size"`
+	}
+	w.decodeAndClose(response, &out)
+	if out.SHA256 != wantHash || out.Size != int64(len(payload)) {
+		w.t.Fatalf("collection blob write=%+v want hash=%s size=%d", out, wantHash, len(payload))
+	}
+	return status
+}
+
+func (w *apiPerformanceWorkload) readCollectionBlob(node int, col, hash, wantHash string, wantSize int64) int {
+	response, status := w.response(w.request(node, http.MethodGet, artifactHTTPPrefix+"performance/collections/"+col+"/blobs/"+hash, nil, ""), http.StatusOK)
+	defer response.Body.Close()
+	sum := sha256.New()
+	n, err := io.Copy(sum, response.Body)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if n != wantSize || hex.EncodeToString(sum.Sum(nil)) != wantHash {
+		w.t.Fatalf("collection blob read size=%d hash=%s", n, hex.EncodeToString(sum.Sum(nil)))
+	}
+	return status
+}
+
+func (w *apiPerformanceWorkload) writeBlobRef(node int, col, name, operation, blobHash string) int {
+	raw, err := json.Marshal(ArtifactBlobRefWrite{
+		Operation:   operation,
+		Actor:       "performance",
+		BlobHash:    blobHash,
+		ContentType: "application/octet-stream",
+		Filename:    name + ".bin",
+	})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	response, status := w.response(w.request(node, http.MethodPut, artifactHTTPPrefix+"performance/collections/"+col+"/artifacts/"+name, bytes.NewReader(raw), "application/json"), http.StatusOK)
+	var out struct {
+		Revision string `json:"revision"`
+		BlobHash string `json:"blob_hash"`
+	}
+	w.decodeAndClose(response, &out)
+	if out.Revision == "" || out.BlobHash != blobHash {
+		w.t.Fatalf("blob ref write=%+v", out)
+	}
+	return status
+}
+
+func (w *apiPerformanceWorkload) getPlain(node int, path, wantSubstr string) int {
+	response, status := w.response(w.request(node, http.MethodGet, path, nil, ""), http.StatusOK)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if wantSubstr != "" && !strings.Contains(string(body), wantSubstr) {
+		w.t.Fatalf("GET %s missing %q", path, wantSubstr)
+	}
+	return status
 }
