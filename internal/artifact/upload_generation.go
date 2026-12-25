@@ -78,10 +78,21 @@ func (s *uploadGenerationStore) Advance(ctx context.Context, requestID string) (
 }
 
 func (s *uploadGenerationStore) Generation(ctx context.Context) (int64, error) {
+	return s.readGeneration(ctx, s.index.readConsistency())
+}
+
+// GenerationHint reads the local SQLite generation without a ReadIndex quorum
+// round-trip. Callers enforce the exact generation window atomically inside
+// GuardedHeadCommit and fall back to linearizable Generation on rejection.
+func (s *uploadGenerationStore) GenerationHint(ctx context.Context) (int64, error) {
+	return s.readGeneration(ctx, rhiza.ConsistencyLocal)
+}
+
+func (s *uploadGenerationStore) readGeneration(ctx context.Context, consistency string) (int64, error) {
 	if s == nil || s.index == nil || s.index.db == nil {
 		return 0, errInvalidUploadGeneration
 	}
-	result, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT generation FROM galpi_upload_generation WHERE id=1`, Consistency: s.index.readConsistency()})
+	result, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT generation FROM galpi_upload_generation WHERE id=1`, Consistency: consistency})
 	if err != nil {
 		return 0, fmt.Errorf("read upload generation: %w", err)
 	}

@@ -240,6 +240,7 @@ type rhizaStore struct {
 	referenceAuditEpoch     int64
 	referenceAuditStop      func()
 	referenceAuditWatchOnce sync.Once
+	quorumFlight            singleflightGroup[struct{}]
 }
 
 func (s *rhizaStore) usableResolution(result rhiza.ResolveExecuteResult) bool {
@@ -316,17 +317,20 @@ func (s *rhizaStore) ensureReferenceAuditWatch() {
 }
 
 // CheckQuorum verifies readiness. Non-local stores use a linearizable read as
-// a quorum barrier. Local stores keep the standalone readiness check.
+// a quorum barrier, coalescing concurrent probes via singleflight.
 func (s *rhizaStore) CheckQuorum(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return errors.New("rhiza store is not open")
 	}
-	if err := s.db.Ready(ctx); err != nil {
-		return errors.Join(rhiza.ErrNotReady, err)
-	}
-	_, err := s.db.Query(ctx, rhiza.QueryRequest{
-		SQL:         "SELECT 1",
-		Consistency: s.readConsistency(),
+	_, err := s.quorumFlight.Do("quorum", func() (struct{}, error) {
+		if err := s.db.Ready(ctx); err != nil {
+			return struct{}{}, errors.Join(rhiza.ErrNotReady, err)
+		}
+		_, err := s.db.Query(ctx, rhiza.QueryRequest{
+			SQL:         "SELECT 1",
+			Consistency: s.readConsistency(),
+		})
+		return struct{}{}, err
 	})
 	return err
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mrchypark/rhiza"
@@ -25,32 +26,78 @@ type ArtifactCollectionListPage struct {
 	NextCursor  string                   `json:"next_cursor,omitempty"`
 }
 
+type collectionCacheEntry struct {
+	found bool
+	view  ArtifactCollectionView
+}
+
 // artifactCollectionStore persists explicit collection settings (such as
 // blob_enabled) in Rhiza SQLite. Unregistered collections default to
 // blob_enabled=false so existing artifact paths stay backward compatible.
 type artifactCollectionStore struct {
 	index       *rhizaStore
-	mu          sync.Mutex
-	schemaReady bool
+	schemaMu    sync.Mutex
+	schemaReady atomic.Bool
+	cacheMu     sync.RWMutex
+	cache       map[string]collectionCacheEntry
+	getFlight   singleflightGroup[ArtifactCollectionView]
+	watchOnce   sync.Once
+	watchActive atomic.Bool
 }
 
 func newArtifactCollectionStore(ctx context.Context, index *rhizaStore) (*artifactCollectionStore, error) {
 	if index == nil || index.db == nil {
 		return nil, errors.New("rhiza store is required")
 	}
-	s := &artifactCollectionStore{index: index}
+	s := &artifactCollectionStore{
+		index: index,
+		cache: make(map[string]collectionCacheEntry),
+	}
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, err
 	}
+	s.startWatch()
 	return s, nil
 }
 
+func (s *artifactCollectionStore) startWatch() {
+	s.watchOnce.Do(func() {
+		ch, _, err := s.index.WatchTables("galpi_collection")
+		if err != nil {
+			return
+		}
+		s.watchActive.Store(true)
+		go func() {
+			for range ch {
+				s.invalidateCache()
+			}
+			s.watchActive.Store(false)
+			s.invalidateCache()
+		}()
+	})
+}
+
+func (s *artifactCollectionStore) invalidateCache() {
+	s.cacheMu.Lock()
+	clear(s.cache)
+	s.cacheMu.Unlock()
+}
+
+func collectionCacheKey(workspace, collection string) string {
+	return workspace + "\x00" + collection
+}
+
 func (s *artifactCollectionStore) ensureSchema(ctx context.Context) error {
-	if s.schemaReady {
+	if s.schemaReady.Load() {
+		return nil
+	}
+	s.schemaMu.Lock()
+	defer s.schemaMu.Unlock()
+	if s.schemaReady.Load() {
 		return nil
 	}
 	if ok, err := s.index.hasSchemaObjects(ctx, "galpi_collection"); err == nil && ok {
-		s.schemaReady = true
+		s.schemaReady.Store(true)
 		return nil
 	}
 	res, err := s.index.db.Execute(ctx, rhiza.ExecuteRequest{
@@ -70,7 +117,7 @@ func (s *artifactCollectionStore) ensureSchema(ctx context.Context) error {
 	if res.Status != rhiza.MutationCommitted {
 		return fmt.Errorf("initialize collection store: mutation status %q", res.Status)
 	}
-	s.schemaReady = true
+	s.schemaReady.Store(true)
 	return nil
 }
 
@@ -78,8 +125,6 @@ func (s *artifactCollectionStore) UpsertCollection(ctx context.Context, workspac
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) {
 		return ArtifactCollectionView{}, errors.New("invalid artifact collection scope")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ensureSchema(ctx); err != nil {
 		return ArtifactCollectionView{}, err
 	}
@@ -103,22 +148,63 @@ func (s *artifactCollectionStore) UpsertCollection(ctx context.Context, workspac
 	if res.Status != rhiza.MutationCommitted {
 		return ArtifactCollectionView{}, fmt.Errorf("upsert collection: mutation status %q", res.Status)
 	}
-	return s.getLocked(ctx, workspace, collection)
+	v, err := s.queryCollection(ctx, workspace, collection)
+	if err == nil && s.watchActive.Load() {
+		s.cacheMu.Lock()
+		s.cache[collectionCacheKey(workspace, collection)] = collectionCacheEntry{found: true, view: v}
+		s.cacheMu.Unlock()
+	}
+	return v, err
 }
 
 func (s *artifactCollectionStore) GetCollection(ctx context.Context, workspace, collection string) (ArtifactCollectionView, error) {
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || !artifactIdentifier.MatchString(collection) {
 		return ArtifactCollectionView{}, errors.New("invalid artifact collection scope")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ensureSchema(ctx); err != nil {
 		return ArtifactCollectionView{}, err
 	}
-	return s.getLocked(ctx, workspace, collection)
+	key := collectionCacheKey(workspace, collection)
+	if s.watchActive.Load() {
+		s.cacheMu.RLock()
+		entry, ok := s.cache[key]
+		s.cacheMu.RUnlock()
+		if ok {
+			if !entry.found {
+				return ArtifactCollectionView{}, errRevisionNotFound
+			}
+			return entry.view, nil
+		}
+	}
+	return s.getFlight.Do(key, func() (ArtifactCollectionView, error) {
+		if s.watchActive.Load() {
+			s.cacheMu.RLock()
+			entry, ok := s.cache[key]
+			s.cacheMu.RUnlock()
+			if ok {
+				if !entry.found {
+					return ArtifactCollectionView{}, errRevisionNotFound
+				}
+				return entry.view, nil
+			}
+		}
+		v, err := s.queryCollection(ctx, workspace, collection)
+		if s.watchActive.Load() {
+			if errors.Is(err, errRevisionNotFound) {
+				s.cacheMu.Lock()
+				s.cache[key] = collectionCacheEntry{found: false}
+				s.cacheMu.Unlock()
+			} else if err == nil {
+				s.cacheMu.Lock()
+				s.cache[key] = collectionCacheEntry{found: true, view: v}
+				s.cacheMu.Unlock()
+			}
+		}
+		return v, err
+	})
 }
 
-func (s *artifactCollectionStore) getLocked(ctx context.Context, workspace, collection string) (ArtifactCollectionView, error) {
+func (s *artifactCollectionStore) queryCollection(ctx context.Context, workspace, collection string) (ArtifactCollectionView, error) {
 	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{
 		SQL:         `SELECT blob_enabled, created_at, updated_at FROM galpi_collection WHERE workspace=? AND collection=?`,
 		Args:        []any{workspace, collection},
@@ -166,8 +252,6 @@ func (s *artifactCollectionStore) ListCollections(ctx context.Context, workspace
 	if s == nil || s.index == nil || !artifactIdentifier.MatchString(workspace) || (after != "" && !artifactIdentifier.MatchString(after)) || limit < 1 || limit > 100 {
 		return nil, "", errors.New("invalid collection list")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ensureSchema(ctx); err != nil {
 		return nil, "", err
 	}

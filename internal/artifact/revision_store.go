@@ -48,6 +48,12 @@ type revisionStore struct {
 	resolve          func(context.Context, rhiza.ExecuteRequest) (rhiza.ResolveExecuteResult, error)
 	lifecycle        *objectLifecycle
 	uploadGeneration *uploadGenerationStore
+	cursorKeyMu      sync.RWMutex
+	cursorKey        []byte
+	recordCache      *memLRU
+	bodyCache        *memLRU
+	recordFlight     singleflightGroup[revision.RevisionRecord]
+	bodyFlight       singleflightGroup[[]byte]
 }
 
 func (s *revisionStore) revisionBodyLimit() int64 {
@@ -93,7 +99,15 @@ func newRevisionStoreWithResolver(ctx context.Context, index *rhizaStore, object
 	}
 	// The standalone service has no event consumer. Preserve old outbox rows
 	// for recovery, but do not create new undeliverable events.
-	store := &revisionStore{index: index, objects: objects, nodeID: nodeID, execute: index.db.Execute, resolve: resolve}
+	store := &revisionStore{
+		index:       index,
+		objects:     objects,
+		nodeID:      nodeID,
+		execute:     index.db.Execute,
+		resolve:     resolve,
+		recordCache: defaultMemLRU(),
+		bodyCache:   defaultMemLRU(),
+	}
 	if err := ensureJournalReceipts(ctx, index); err != nil {
 		return nil, err
 	}
@@ -468,9 +482,18 @@ func (s *revisionStore) Ready(ctx context.Context) error {
 }
 
 func (s *revisionStore) CursorKey(ctx context.Context) ([]byte, error) {
+	s.cursorKeyMu.RLock()
+	if len(s.cursorKey) == 32 {
+		out := make([]byte, 32)
+		copy(out, s.cursorKey)
+		s.cursorKeyMu.RUnlock()
+		return out, nil
+	}
+	s.cursorKeyMu.RUnlock()
+
 	const keyID = "revision-cursor-key-v1"
 	read := func() ([]byte, error) {
-		rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT value FROM galpi_core WHERE id=?`, Args: []any{keyID}, Consistency: s.index.readConsistency()})
+		rows, err := s.index.queryImmutable(ctx, `SELECT value FROM galpi_core WHERE id=?`, keyID)
 		if err != nil {
 			return nil, fmt.Errorf("read revision cursor key: %w", err)
 		}
@@ -491,8 +514,16 @@ func (s *revisionStore) CursorKey(ctx context.Context) ([]byte, error) {
 		return key, nil
 	}
 	key, err := read()
+	if err == nil {
+		s.cursorKeyMu.Lock()
+		if len(s.cursorKey) == 0 {
+			s.cursorKey = append([]byte(nil), key...)
+		}
+		s.cursorKeyMu.Unlock()
+		return key, nil
+	}
 	if !errors.Is(err, errRevisionNotFound) {
-		return key, err
+		return nil, err
 	}
 	key = make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -505,7 +536,15 @@ func (s *revisionStore) CursorKey(ctx context.Context) ([]byte, error) {
 	if result.Status != rhiza.MutationCommitted {
 		return nil, fmt.Errorf("persist revision cursor key: mutation status %q", result.Status)
 	}
-	return read()
+	key, err = read()
+	if err == nil {
+		s.cursorKeyMu.Lock()
+		if len(s.cursorKey) == 0 {
+			s.cursorKey = append([]byte(nil), key...)
+		}
+		s.cursorKeyMu.Unlock()
+	}
+	return key, err
 }
 
 // Append writes content before advancing the index. Failed CAS can leave an
@@ -535,19 +574,21 @@ func (s *revisionStore) AppendReader(ctx context.Context, record revision.Revisi
 	flight.mu.Lock()
 	defer flight.mu.Unlock()
 	defer s.releaseFlight(flight)
+	linearizableGen := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		id, err := s.append(ctx, flight, record, body)
+		id, err := s.append(ctx, flight, record, body, linearizableGen)
 		if !errors.Is(err, errRevisionGenerationStale) {
 			return id, err
 		}
+		linearizableGen = true
 	}
 }
 
 // append performs one immutable upload attempt while its operation flight is held.
-func (s *revisionStore) append(ctx context.Context, flight *revisionFlight, record revision.RevisionRecord, body *stagedRevisionBody) (string, error) {
+func (s *revisionStore) append(ctx context.Context, flight *revisionFlight, record revision.RevisionRecord, body *stagedRevisionBody, linearizableGen bool) (string, error) {
 	if err := s.recoverFlight(ctx, flight); err != nil {
 		return "", err
 	}
@@ -560,7 +601,15 @@ func (s *revisionStore) append(ctx context.Context, flight *revisionFlight, reco
 	if s.uploadGeneration == nil {
 		return "", errors.New("revision upload generation is unavailable")
 	}
-	generation, err := s.uploadGeneration.Generation(ctx)
+	var (
+		generation int64
+		err        error
+	)
+	if linearizableGen {
+		generation, err = s.uploadGeneration.Generation(ctx)
+	} else {
+		generation, err = s.uploadGeneration.GenerationHint(ctx)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -604,14 +653,17 @@ func (s *revisionStore) append(ctx context.Context, flight *revisionFlight, reco
 	if err != nil {
 		return "", err
 	}
-	if _, err := s.lifecycle.Reserve(ctx, record.BodyKey, record.BodyHash, request.RequestID); err != nil {
+	// Reserve only needs quorum/local WAL durability here: the subsequent
+	// revision commit runs at the cluster's configured durability (before-ack)
+	// at a higher slot, which archives this reservation before HTTP 201 is sent.
+	if _, err := s.lifecycle.Reserve(rhiza.WithAsyncWrite(ctx), record.BodyKey, record.BodyHash, request.RequestID); err != nil {
 		return "", fmt.Errorf("reserve revision object: %w", err)
 	}
 	if _, err := body.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("rewind revision body: %w", err)
 	}
 	if err := s.objects.PutReaderIfAbsent(ctx, record.BodyKey, body, body.size); err != nil {
-		_, _ = s.lifecycle.MarkAbandoned(ctx, record.BodyKey, "revision-abandon-"+request.RequestID)
+		_, _ = s.lifecycle.MarkAbandoned(rhiza.WithAsyncWrite(ctx), record.BodyKey, "revision-abandon-"+request.RequestID)
 		return "", fmt.Errorf("write revision object: %w", err)
 	}
 	pending := pendingRevision{
@@ -701,6 +753,9 @@ func (s *revisionStore) append(ctx context.Context, flight *revisionFlight, reco
 			flight.uncertain = fmt.Errorf("write resolved revision: %w", err)
 			return "", flight.uncertain
 		}
+		if s.recordCache != nil {
+			s.recordCache.Put(record.Workspace+"\x00"+record.Product+"\x00"+record.Document+"\x00"+id, raw)
+		}
 		return id, nil
 	}
 	if len(rows.Rows) == 0 || (len(rows.Rows) == 1 && len(rows.Rows[0]) == 2 && rows.Rows[0][0] != id) {
@@ -761,6 +816,47 @@ func (s *revisionStore) OpenRevision(ctx context.Context, workspace, product, do
 	if err != nil {
 		return revision.RevisionRecord{}, nil, 0, err
 	}
+	bodyCacheKey := record.BodyKey + "\x00" + record.BodyHash
+	if cached, ok := s.bodyCache.Get(bodyCacheKey); ok {
+		return record, io.NopCloser(bytes.NewReader(cached)), int64(len(cached)), nil
+	}
+	if s.bodyCache != nil {
+		var largeBody io.ReadCloser
+		var largeSize int64
+		data, err := s.bodyFlight.Do(bodyCacheKey, func() ([]byte, error) {
+			if cached, ok := s.bodyCache.Get(bodyCacheKey); ok {
+				return cached, nil
+			}
+			body, size, err := s.openRevisionBody(ctx, record)
+			if err != nil {
+				return nil, err
+			}
+			if size > 0 && size <= s.bodyCache.maxEntry {
+				b, readErr := io.ReadAll(body)
+				closeErr := body.Close()
+				if readErr != nil {
+					return nil, readErr
+				}
+				if closeErr != nil {
+					return nil, closeErr
+				}
+				s.bodyCache.Put(bodyCacheKey, b)
+				return b, nil
+			}
+			largeBody = body
+			largeSize = size
+			return nil, nil
+		})
+		if err != nil {
+			return revision.RevisionRecord{}, nil, 0, err
+		}
+		if data != nil {
+			return record, io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+		}
+		if largeBody != nil {
+			return record, largeBody, largeSize, nil
+		}
+	}
 	body, size, err := s.openRevisionBody(ctx, record)
 	if err != nil {
 		return revision.RevisionRecord{}, nil, 0, err
@@ -773,22 +869,37 @@ func (s *revisionStore) metadata(ctx context.Context, workspace, product, docume
 }
 
 func (s *revisionStore) readRecord(ctx context.Context, workspace, product, document, revisionID string) (revision.RevisionRecord, error) {
-	var record revision.RevisionRecord
-	rows, err := s.index.queryImmutable(ctx, `SELECT record FROM galpi_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, workspace, product, document, revisionID)
-	if err != nil {
-		return record, fmt.Errorf("read revision index: %w", err)
+	recCacheKey := workspace + "\x00" + product + "\x00" + document + "\x00" + revisionID
+	if cached, ok := s.recordCache.Get(recCacheKey); ok {
+		var record revision.RevisionRecord
+		if json.Unmarshal(cached, &record) == nil && record.Workspace == workspace && record.Product == product && record.Document == document {
+			return record, nil
+		}
 	}
-	if len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 {
-		return record, errRevisionNotFound
-	}
-	raw, ok := rows.Rows[0][0].(string)
-	if !ok || revisionHash([]byte(raw)) != revisionID || json.Unmarshal([]byte(raw), &record) != nil || record.Workspace != workspace || record.Product != product || record.Document != document {
-		return revision.RevisionRecord{}, errors.New("invalid revision record")
-	}
-	if _, err := revisionBodyObjectKey(record); err != nil {
-		return revision.RevisionRecord{}, errors.New("invalid revision record")
-	}
-	return record, nil
+	return s.recordFlight.Do(recCacheKey, func() (revision.RevisionRecord, error) {
+		var record revision.RevisionRecord
+		if cached, ok := s.recordCache.Get(recCacheKey); ok {
+			if json.Unmarshal(cached, &record) == nil && record.Workspace == workspace && record.Product == product && record.Document == document {
+				return record, nil
+			}
+		}
+		rows, err := s.index.queryImmutable(ctx, `SELECT record FROM galpi_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, workspace, product, document, revisionID)
+		if err != nil {
+			return record, fmt.Errorf("read revision index: %w", err)
+		}
+		if len(rows.Rows) != 1 || len(rows.Rows[0]) != 1 {
+			return record, errRevisionNotFound
+		}
+		raw, ok := rows.Rows[0][0].(string)
+		if !ok || revisionHash([]byte(raw)) != revisionID || json.Unmarshal([]byte(raw), &record) != nil || record.Workspace != workspace || record.Product != product || record.Document != document {
+			return revision.RevisionRecord{}, errors.New("invalid revision record")
+		}
+		if _, err := revisionBodyObjectKey(record); err != nil {
+			return revision.RevisionRecord{}, errors.New("invalid revision record")
+		}
+		s.recordCache.Put(recCacheKey, []byte(raw))
+		return record, nil
+	})
 }
 
 func (s *revisionStore) Head(ctx context.Context, workspace, product, document string) (string, error) {

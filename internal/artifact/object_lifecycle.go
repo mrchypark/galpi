@@ -97,7 +97,10 @@ func (l *objectLifecycle) Reserve(ctx context.Context, bodyKey, bodyHash, reques
 	if err := l.execute(ctx, mutation); err != nil {
 		return objectLifecycleRecord{}, fmt.Errorf("reserve object body key: %w", err)
 	}
-	record, err := l.get(ctx, bodyKey)
+	record, err := l.getLocal(ctx, bodyKey)
+	if err != nil {
+		record, err = l.get(ctx, bodyKey)
+	}
 	if err != nil {
 		return objectLifecycleRecord{}, err
 	}
@@ -202,7 +205,15 @@ func (l *objectLifecycle) ReferenceCommitStatement(bodyKey, referenceRequest, re
 }
 
 func (l *objectLifecycle) get(ctx context.Context, bodyKey string) (objectLifecycleRecord, error) {
-	rows, err := l.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT body_key,body_hash,reservation_request,state,deletion_request,reference_request,abandon_request FROM galpi_object_lifecycle WHERE body_key=?`, Args: []any{bodyKey}, Consistency: l.index.readConsistency()})
+	return l.getWithConsistency(ctx, bodyKey, l.index.readConsistency())
+}
+
+func (l *objectLifecycle) getLocal(ctx context.Context, bodyKey string) (objectLifecycleRecord, error) {
+	return l.getWithConsistency(ctx, bodyKey, rhiza.ConsistencyLocal)
+}
+
+func (l *objectLifecycle) getWithConsistency(ctx context.Context, bodyKey string, consistency string) (objectLifecycleRecord, error) {
+	rows, err := l.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT body_key,body_hash,reservation_request,state,deletion_request,reference_request,abandon_request FROM galpi_object_lifecycle WHERE body_key=?`, Args: []any{bodyKey}, Consistency: consistency})
 	if err != nil {
 		return objectLifecycleRecord{}, fmt.Errorf("read object lifecycle: %w", err)
 	}
