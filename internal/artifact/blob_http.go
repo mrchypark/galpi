@@ -111,6 +111,23 @@ func (h *blobHTTPHandler) Close() error {
 	return h.cache.Close()
 }
 
+// statBlob verifies that an immutable blob exists in the workspace blob store
+// and returns its byte size.
+func (h *blobHTTPHandler) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
+	if h == nil || h.store == nil {
+		return 0, errors.New("blob store is not open")
+	}
+	if h.transfer != nil {
+		return h.transfer.statBlob(ctx, workspace, hash)
+	}
+	r, err := h.store.open(ctx, workspace, hash)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	return io.Copy(io.Discard, r)
+}
+
 func (h *blobHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawPath != "" || r.URL.EscapedPath() != r.URL.Path || r.URL.ForceQuery {
 		http.Error(w, "ambiguous request target", http.StatusBadRequest)
