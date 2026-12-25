@@ -32,7 +32,15 @@ const apiPerfIterations = 5
 var apiPerfSizes = []int{1 << 20, 3 << 20}
 var apiPerfProviders = []string{"S3", "GCS", "AZURE"}
 var apiPerfDurabilities = []string{"async", "before-ack"}
-var apiPerfOperations = []string{"revision_write", "revision_update", "revision_retry", "revision_read", "operation_lookup", "head", "versions", "artifact_list", "blob_write", "blob_retry", "blob_read", "blob_range", "release_create", "release_read", "release_activate", "rollback", "active", "history", "release_list"}
+var apiPerfOperations = []string{
+	"revision_write", "revision_update", "revision_retry", "revision_read", "operation_lookup",
+	"head", "versions", "artifact_list",
+	"blob_write", "blob_retry", "blob_read", "blob_range",
+	"collection_upsert", "collection_get", "collection_list",
+	"collection_blob_write", "collection_blob_read", "artifact_blob_ref_write",
+	"release_create", "release_read", "release_activate", "rollback", "active", "history", "release_list",
+	"metrics", "readyz",
+}
 
 type apiPerfObservation struct {
 	Operation        string `json:"operation"`
@@ -255,15 +263,21 @@ func apiPerfCluster(t *testing.T, ctx context.Context, base rhiza.Config, cluste
 		if closer != nil {
 			bodyClosers = append(bodyClosers, closer)
 		}
-		handler, releases, err := artifactServiceHandler(ctx, index, stores[i])
-		if err != nil {
-			t.Fatal(err)
-		}
 		blob, err := newBlobHTTPHandler(index.objects)
 		if err != nil {
 			t.Fatal(err)
 		}
 		blobs = append(blobs, blob)
+		var verifyBlob func(context.Context, string, string) (int64, error)
+		if statter, ok := blob.(interface {
+			statBlob(context.Context, string, string) (int64, error)
+		}); ok {
+			verifyBlob = statter.statBlob
+		}
+		handler, releases, err := artifactServiceHandlerWithBlobs(ctx, index, stores[i], blob, verifyBlob)
+		if err != nil {
+			t.Fatal(err)
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/api/v1/blobs/", blob)
 		mux.Handle("/api/v1/maintenance/peers/", peerRecoveryHTTPHandler(index))
