@@ -24,6 +24,7 @@
     "objstore_access_key": "<access-key>",
     "objstore_secret_key": "<secret-key>",
     "objstore_durability": "before-ack",
-    "objstore_archive_compression": true
+    "objstore_archive_compression": true,
+    "objstore_archive_inline": true
   }
 }

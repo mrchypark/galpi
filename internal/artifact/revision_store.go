@@ -774,7 +774,7 @@ func (s *revisionStore) metadata(ctx context.Context, workspace, product, docume
 
 func (s *revisionStore) readRecord(ctx context.Context, workspace, product, document, revisionID string) (revision.RevisionRecord, error) {
 	var record revision.RevisionRecord
-	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT record FROM galpi_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, Args: []any{workspace, product, document, revisionID}, Consistency: s.index.readConsistency()})
+	rows, err := s.index.queryImmutable(ctx, `SELECT record FROM galpi_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, workspace, product, document, revisionID)
 	if err != nil {
 		return record, fmt.Errorf("read revision index: %w", err)
 	}

@@ -402,7 +402,7 @@ func (s *artifactReleaseStore) ReadRelease(ctx context.Context, workspace, colle
 	if err := s.ready(ctx); err != nil {
 		return artifactReleaseManifest{}, err
 	}
-	rows, err := s.index.db.Query(ctx, rhiza.QueryRequest{SQL: `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, Args: []any{workspace, collection, id}, Consistency: s.index.readConsistency()})
+	rows, err := s.index.queryImmutable(ctx, `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, workspace, collection, id)
 	if err != nil {
 		return artifactReleaseManifest{}, err
 	}

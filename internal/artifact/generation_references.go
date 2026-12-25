@@ -42,6 +42,7 @@ func (s *revisionStore) committedGenerationReferences(ctx context.Context, bodyK
 		}
 		references[key] = false
 	}
+	s.index.ensureReferenceAuditWatch()
 	s.index.referenceAuditMu.Lock()
 	defer s.index.referenceAuditMu.Unlock()
 	epoch, err := referenceEpoch(ctx, s.index)

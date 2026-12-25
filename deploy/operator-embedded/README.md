@@ -74,9 +74,11 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
    every placeholder. Rhiza v0.54.2 uses top-level `WriterImage`, `Service`,
    `Policy`, and optional `TmpSizeLimitMiB` fields (replacing the earlier
    `EmbeddedRuntime` and `GuardOnly` nesting), and supports
-   `Storage.objstore_archive_compression: true` for S2 archive compression. Use
-   the identical Galpi image digest for `WriterImage` and the CR container.
-   Create the immutable Secret:
+   `Storage.objstore_archive_compression: true` with
+   `Storage.objstore_archive_inline: true` (`inline-s2-v1`, creation-time only)
+   to inline small S2-compressed batches and avoid extra object-store PUTs on
+   `before-ack` writes. Use the identical Galpi image digest for `WriterImage`
+   and the CR container. Create the immutable Secret:
 
    ```sh
    kubectl -n galpi create secret generic galpi-runtime \
@@ -203,6 +205,21 @@ HTTP port can therefore cause an irreversible seal.
   `min(maxRecoveriesPerDay, 64)` per 24h (`0` means unlimited daily count).
   Omitting `Policy.cooldownSeconds` defaults to `60`; setting it to `0` or a
   negative value blocks automatic recovery (`AutoBlocked`).
+
+## Optional topologies
+
+- **Non-voting read scale-out (`spec.partitionReaders`)**: For read-heavy
+  deployments where eventual consistency (`refreshIntervalSeconds`) is
+  acceptable (for example, listing or resolving published releases), you can
+  attach `spec.partitionReaders` on the `RhizaCluster` CR to run independent
+  read-only SQLite replicas with local indexes without expanding the write
+  quorum.
+- **Persistent volumes (`spec.persistentVolume`)**: Setting
+  `spec.persistentVolume` switches writers to a PVC-backed StatefulSet to
+  avoid cold-start checkpoint restores on large metadata sets. Persistent
+  voters require `automaticRecovery: "OFF"` and do not support NoPVC
+  blue-green image upgrades; keep NoPVC as the default when automatic DR and
+  blue-green upgrades are required.
 
 ## Files
 
