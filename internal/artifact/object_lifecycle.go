@@ -94,11 +94,17 @@ func (l *objectLifecycle) Reserve(ctx context.Context, bodyKey, bodyHash, reques
 		SELECT ?,?,?,'pending'
 		WHERE NOT EXISTS (SELECT 1 FROM galpi_object_lifecycle WHERE body_key=?)
 		AND NOT EXISTS (SELECT 1 FROM galpi_object_lifecycle WHERE reservation_request=?)`, Args: []any{bodyKey, bodyHash, request, bodyKey, request}}
-	if err := l.execute(ctx, mutation); err != nil {
+	inserted, err := l.executeWithRows(ctx, mutation)
+	if err != nil {
 		return objectLifecycleRecord{}, fmt.Errorf("reserve object body key: %w", err)
 	}
-	record, err := l.getLocal(ctx, bodyKey)
-	if err != nil {
+	var record objectLifecycleRecord
+	if inserted == 1 {
+		record, err = l.getLocal(ctx, bodyKey)
+		if err != nil {
+			record, err = l.get(ctx, bodyKey)
+		}
+	} else {
 		record, err = l.get(ctx, bodyKey)
 	}
 	if err != nil {
@@ -236,16 +242,21 @@ func (l *objectLifecycle) getWithConsistency(ctx context.Context, bodyKey string
 }
 
 func (l *objectLifecycle) execute(ctx context.Context, request rhiza.ExecuteRequest) error {
+	_, err := l.executeWithRows(ctx, request)
+	return err
+}
+
+func (l *objectLifecycle) executeWithRows(ctx context.Context, request rhiza.ExecuteRequest) (int64, error) {
 	response, err := l.executeMutation(ctx, request)
 	if err == nil && response.Status == rhiza.MutationCommitted {
-		return nil
+		return response.RowsAffected, nil
 	}
 	if err == nil {
-		return fmt.Errorf("mutation status %q", response.Status)
+		return 0, fmt.Errorf("mutation status %q", response.Status)
 	}
 	resolved, resolveErr := l.resolveMutation(ctx, request)
 	if resolveErr == nil && l.index.usableResolution(resolved) {
-		return nil
+		return 0, nil
 	}
-	return err
+	return 0, err
 }

@@ -34,11 +34,14 @@ type collectionCacheEntry struct {
 // artifactCollectionStore persists explicit collection settings (such as
 // blob_enabled) in Rhiza SQLite. Unregistered collections default to
 // blob_enabled=false so existing artifact paths stay backward compatible.
+const maxCollectionCacheEntries = 4096
+
 type artifactCollectionStore struct {
 	index       *rhizaStore
 	schemaMu    sync.Mutex
 	schemaReady atomic.Bool
 	cacheMu     sync.RWMutex
+	cacheEpoch  uint64
 	cache       map[string]collectionCacheEntry
 	getFlight   singleflightGroup[ArtifactCollectionView]
 	watchOnce   sync.Once
@@ -79,7 +82,26 @@ func (s *artifactCollectionStore) startWatch() {
 
 func (s *artifactCollectionStore) invalidateCache() {
 	s.cacheMu.Lock()
+	s.cacheEpoch++
 	clear(s.cache)
+	s.cacheMu.Unlock()
+}
+
+func (s *artifactCollectionStore) localCacheEnabled() bool {
+	return s.index != nil && s.index.local && s.watchActive.Load()
+}
+
+func (s *artifactCollectionStore) putCache(key string, epoch uint64, v ArtifactCollectionView) {
+	if !s.localCacheEnabled() {
+		return
+	}
+	s.cacheMu.Lock()
+	if s.cacheEpoch == epoch {
+		if len(s.cache) >= maxCollectionCacheEntries {
+			clear(s.cache)
+		}
+		s.cache[key] = collectionCacheEntry{found: true, view: v}
+	}
 	s.cacheMu.Unlock()
 }
 
@@ -148,11 +170,12 @@ func (s *artifactCollectionStore) UpsertCollection(ctx context.Context, workspac
 	if res.Status != rhiza.MutationCommitted {
 		return ArtifactCollectionView{}, fmt.Errorf("upsert collection: mutation status %q", res.Status)
 	}
+	s.cacheMu.RLock()
+	epoch := s.cacheEpoch
+	s.cacheMu.RUnlock()
 	v, err := s.queryCollection(ctx, workspace, collection)
-	if err == nil && s.watchActive.Load() {
-		s.cacheMu.Lock()
-		s.cache[collectionCacheKey(workspace, collection)] = collectionCacheEntry{found: true, view: v}
-		s.cacheMu.Unlock()
+	if err == nil {
+		s.putCache(collectionCacheKey(workspace, collection), epoch, v)
 	}
 	return v, err
 }
@@ -165,40 +188,28 @@ func (s *artifactCollectionStore) GetCollection(ctx context.Context, workspace, 
 		return ArtifactCollectionView{}, err
 	}
 	key := collectionCacheKey(workspace, collection)
-	if s.watchActive.Load() {
+	if s.localCacheEnabled() {
 		s.cacheMu.RLock()
 		entry, ok := s.cache[key]
 		s.cacheMu.RUnlock()
-		if ok {
-			if !entry.found {
-				return ArtifactCollectionView{}, errRevisionNotFound
-			}
+		if ok && entry.found {
 			return entry.view, nil
 		}
 	}
-	return s.getFlight.Do(key, func() (ArtifactCollectionView, error) {
-		if s.watchActive.Load() {
+	return s.getFlight.Do(ctx, key, func(flightCtx context.Context) (ArtifactCollectionView, error) {
+		var epoch uint64
+		if s.localCacheEnabled() {
 			s.cacheMu.RLock()
+			epoch = s.cacheEpoch
 			entry, ok := s.cache[key]
 			s.cacheMu.RUnlock()
-			if ok {
-				if !entry.found {
-					return ArtifactCollectionView{}, errRevisionNotFound
-				}
+			if ok && entry.found {
 				return entry.view, nil
 			}
 		}
-		v, err := s.queryCollection(ctx, workspace, collection)
-		if s.watchActive.Load() {
-			if errors.Is(err, errRevisionNotFound) {
-				s.cacheMu.Lock()
-				s.cache[key] = collectionCacheEntry{found: false}
-				s.cacheMu.Unlock()
-			} else if err == nil {
-				s.cacheMu.Lock()
-				s.cache[key] = collectionCacheEntry{found: true, view: v}
-				s.cacheMu.Unlock()
-			}
+		v, err := s.queryCollection(flightCtx, workspace, collection)
+		if err == nil {
+			s.putCache(key, epoch, v)
 		}
 		return v, err
 	})
