@@ -295,7 +295,8 @@ func (s *rhizaStore) ensureReferenceAuditWatch() {
 	}
 	s.referenceAuditWatchOnce.Do(func() {
 		ch, stop, err := s.WatchTables(
-			"galpi_generation_reference_index",
+			"galpi_revision_body_reference",
+			"galpi_revision_reference_epoch",
 			"galpi_revision_history",
 			"galpi_artifact_release",
 			"galpi_upload_generation",
@@ -322,11 +323,11 @@ func (s *rhizaStore) CheckQuorum(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return errors.New("rhiza store is not open")
 	}
-	_, err := s.quorumFlight.Do("quorum", func() (struct{}, error) {
-		if err := s.db.Ready(ctx); err != nil {
+	_, err := s.quorumFlight.Do(ctx, "quorum", func(flightCtx context.Context) (struct{}, error) {
+		if err := s.db.Ready(flightCtx); err != nil {
 			return struct{}{}, errors.Join(rhiza.ErrNotReady, err)
 		}
-		_, err := s.db.Query(ctx, rhiza.QueryRequest{
+		_, err := s.db.Query(flightCtx, rhiza.QueryRequest{
 			SQL:         "SELECT 1",
 			Consistency: s.readConsistency(),
 		})

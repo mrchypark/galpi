@@ -36,18 +36,8 @@ fields use this shape:
 Use the folder's actual opaque ID. The `root` alias is not accepted because
 returned parent IDs must match the durable mapping exactly.
 
-Use the Helm values below for the standard container paths:
-
-```yaml
-artifact:
-  drive:
-    configSecret: galpi-drive-config
-    configKey: drive.json
-    authSecret: galpi-goauthy-auth
-```
-
-Both Secrets are required when Drive is enabled. Helm mounts them as read-only
-directories at `/etc/artifact/drive` and `/etc/artifact/goauthy`. The
+Mount both Secrets as read-only directories at `/etc/artifact/drive` and
+`/etc/artifact/goauthy` in the Galpi pod spec. The
 configuration Secret provides `drive.json`. The authentication Secret is
 mounted as a complete directory, without `items` or `subPath`, and can contain
 `subject-token`, `client-secret`, and `dpop-key.json`. Kubernetes can update

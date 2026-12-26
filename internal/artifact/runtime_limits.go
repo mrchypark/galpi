@@ -10,10 +10,10 @@ import (
 
 const (
 	defaultRevisionUploadTimeout     = 30 * time.Minute
-	defaultRevisionUploadConcurrency = 16
+	defaultRevisionUploadConcurrency = 32
 	minRevisionUploadTimeout         = time.Second
 	maxRevisionUploadTimeout         = 30 * time.Minute
-	maxRevisionUploadConcurrency     = 64
+	maxRevisionUploadConcurrency     = 128
 )
 
 type revisionUploadRuntimeLimits struct {

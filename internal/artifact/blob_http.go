@@ -22,13 +22,13 @@ import (
 )
 
 const blobHTTPPrefix = "/api/v1/blobs/workspaces/"
-const blobUploadConcurrency = 16
+const blobUploadConcurrency = 32
 const blobUploadReadTimeout = 30 * time.Minute
 
 var errBlobNotFound = errors.New("blob not found")
 
-// blobUploadConcurrency bounds concurrent spool operations. The process needs
-// temporary disk space for two 1 GiB verified reads after a limit reduction.
+// blobUploadConcurrency bounds concurrent spool operations. Size temporary
+// storage according to expected concurrent uploads and downloads.
 type blobHTTPHandler struct {
 	store          blobStore
 	transfer       blobTransferStore
@@ -314,24 +314,26 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 			return
 		}
 	}
+	var knownSize int64 = -1
 	if h.transfer != nil {
 		size, err := h.transfer.statBlob(r.Context(), workspace, hash)
 		if err != nil {
-			blobStoreError(w, err)
+			blobStoreErrorCtx(w, r.Context(), err)
 			return
 		}
+		knownSize = size
 		if size > h.readLimit {
 			h.streamLargeBlob(w, r, workspace, hash, size)
 			return
 		}
 	}
-	if h.memCache != nil {
+	if h.memCache != nil && (knownSize < 0 || knownSize <= h.memCache.maxEntry) {
 		key := workspace + "/" + hash
-		data, err := h.downloadFlight.Do(key, func() ([]byte, error) {
+		data, err := h.downloadFlight.Do(r.Context(), key, func(flightCtx context.Context) ([]byte, error) {
 			if cached, ok := h.memCache.Get(key); ok {
 				return cached, nil
 			}
-			lease, err := h.cachedBlob(r.Context(), workspace, hash)
+			lease, err := h.cachedBlob(flightCtx, workspace, hash)
 			if err != nil {
 				return nil, err
 			}
@@ -351,7 +353,7 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 			return b, nil
 		})
 		if err != nil {
-			blobStoreError(w, err)
+			blobStoreErrorCtx(w, r.Context(), err)
 			return
 		}
 		if data != nil {
@@ -363,7 +365,7 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 	}
 	lease, err := h.cachedBlob(r.Context(), workspace, hash)
 	if err != nil {
-		blobStoreError(w, err)
+		blobStoreErrorCtx(w, r.Context(), err)
 		return
 	}
 	defer lease.Close()
@@ -570,6 +572,20 @@ func blobStoreError(w http.ResponseWriter, err error) {
 		return
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	http.Error(w, "blob storage failure", http.StatusBadGateway)
+}
+
+// blobStoreErrorCtx only suppresses error responses when the current request's
+// own context was canceled, preventing upstream or singleflight errors from
+// turning into silent HTTP 200 empty-body responses.
+func blobStoreErrorCtx(w http.ResponseWriter, reqCtx context.Context, err error) {
+	if errors.Is(err, errBlobNotFound) {
+		http.Error(w, "blob not found", http.StatusNotFound)
+		return
+	}
+	if reqCtx != nil && reqCtx.Err() != nil {
 		return
 	}
 	http.Error(w, "blob storage failure", http.StatusBadGateway)

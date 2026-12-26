@@ -37,22 +37,17 @@ on recoverable points or a way to check every retained recovery point.
 Cleanup runs hourly by default. Set `ARTIFACT_GC_INTERVAL` to an empty string
 to disable it or to a positive Go duration to change the interval. Set
 `ARTIFACT_GC_LIMIT` to an integer from 1 to 1000 to limit each listing page.
-The corresponding Helm values are `artifact.gc.interval` and
-`artifact.gc.limit`. Multiple nodes may collect concurrently without a global
+Multiple nodes may collect concurrently without a global
 writer admission gate. During uninterrupted operation,
 successive generation advances are spaced by at least ten minutes of
 object-store time. Each scheduler restart uses a new pacing identity, so a
 restored counter cannot reuse an older, already-mature pacing record.
 
 At startup, Galpi can resolve some pending revisions from another node when
-Rhiza confirms their outcome or a collection marker exists. An unresolved
-intent from a permanently removed peer may remain when Rhiza reports its
-outcome as unknown or expired and no collection marker exists. After fencing the retired writer and all in-flight requests, an operator can
-invoke `POST /api/v1/maintenance/peers/{node-id}/recover` with
-`{"writer_fenced":true}` on a live node. The endpoint refuses a peer still
-listed as a voter. Keep the identity retired throughout recovery. The request
-assertion does not fence infrastructure. These intents are not automatically
-recovered merely because a node was removed.
+Rhiza confirms their outcome or a collection marker exists. In operator-managed
+clusters, retired-peer and quorum recovery are orchestrated by the Rhiza
+operator rather than `POST /api/v1/maintenance/peers/{node-id}/recover` (which
+returns `409 Conflict`).
 
 Before upgrading, stop any older collector that can delete generation bodies.
 For whole-generation disaster recovery, fence the old writers and resolve

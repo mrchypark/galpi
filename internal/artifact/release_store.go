@@ -421,14 +421,14 @@ func (s *artifactReleaseStore) ReadRelease(ctx context.Context, workspace, colle
 			return release, nil
 		}
 	}
-	return s.readFlight.Do(cacheKey, func() (artifactReleaseManifest, error) {
+	return s.readFlight.Do(ctx, cacheKey, func(flightCtx context.Context) (artifactReleaseManifest, error) {
 		if cached, ok := s.releaseCache.Get(cacheKey); ok {
 			var release artifactReleaseManifest
 			if json.Unmarshal(cached, &release) == nil && release.ID == id && release.Workspace == workspace && release.Collection == collection {
 				return release, nil
 			}
 		}
-		rows, err := s.index.queryImmutable(ctx, `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, workspace, collection, id)
+		rows, err := s.index.queryImmutable(flightCtx, `SELECT manifest FROM galpi_artifact_release WHERE workspace=? AND collection=? AND id=?`, workspace, collection, id)
 		if err != nil {
 			return artifactReleaseManifest{}, err
 		}

@@ -2,15 +2,19 @@ package artifact
 
 import (
 	"container/list"
+	"context"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
-	defaultMemCacheBytes    int64 = 32 << 20 // 32 MiB bounded in-memory LRU for immutable items
-	defaultMemCacheMaxEntry int64 = 512 << 10
+	defaultMemCacheTotalBytes int64 = 32 << 20 // 32 MiB total budget across the 4 immutable LRU caches
+	memCacheInstanceCount     int64 = 4
+	defaultMemCacheMaxEntry   int64 = 512 << 10
+	singleflightTimeout             = 30 * time.Second
 )
 
 type memLRUEntry struct {
@@ -56,13 +60,17 @@ func defaultMemLRU() *memLRU {
 			}
 		}
 	}
-	maxBytes := defaultMemCacheBytes
+	totalBytes := defaultMemCacheTotalBytes
 	if raw := strings.TrimSpace(os.Getenv("ARTIFACT_MEM_CACHE_BYTES")); raw != "" {
 		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
-			maxBytes = n
+			totalBytes = n
 		}
 	}
-	return newMemLRU(maxBytes, defaultMemCacheMaxEntry)
+	perCache := totalBytes / memCacheInstanceCount
+	if perCache < defaultMemCacheMaxEntry {
+		perCache = totalBytes
+	}
+	return newMemLRU(perCache, defaultMemCacheMaxEntry)
 }
 
 func (c *memLRU) Get(key string) ([]byte, bool) {
@@ -128,27 +136,49 @@ type singleflightGroup[T any] struct {
 	calls map[string]*sfCall[T]
 }
 
-func (g *singleflightGroup[T]) Do(key string, fn func() (T, error)) (T, error) {
+// Do executes fn once per concurrent key using a detached, bounded context so
+// a single canceled caller cannot poison healthy coalesced waiters, while each
+// caller still respects its own ctx cancellation.
+func (g *singleflightGroup[T]) Do(ctx context.Context, key string, fn func(context.Context) (T, error)) (T, error) {
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[string]*sfCall[T])
 	}
 	if c, ok := g.calls[key]; ok {
 		g.mu.Unlock()
-		<-c.done
-		return c.val, c.err
+		select {
+		case <-c.done:
+			return c.val, c.err
+		case <-ctx.Done():
+			var zero T
+			return zero, ctx.Err()
+		}
 	}
 	c := &sfCall[T]{done: make(chan struct{})}
 	g.calls[key] = c
 	g.mu.Unlock()
 
-	defer func() {
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
-		close(c.done)
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightTimeout)
+	go func() {
+		defer cancel()
+		defer func() {
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			close(c.done)
+		}()
+		c.val, c.err = fn(flightCtx)
 	}()
 
-	c.val, c.err = fn()
-	return c.val, c.err
+	select {
+	case <-c.done:
+		return c.val, c.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
 }

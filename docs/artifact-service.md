@@ -137,7 +137,7 @@ stored revisions up to the 1 GiB maximum.
 Revision uploads have a configurable whole-request deadline and admission limit.
 The deadline covers multipart reading, storage calls, and generation retries. Set
 `ARTIFACT_REVISION_UPLOAD_TIMEOUT` from `1s` to `30m` (default `30m`) and
-`ARTIFACT_REVISION_UPLOAD_CONCURRENCY` from 1 to 4 (default 1). Admission happens
+`ARTIFACT_REVISION_UPLOAD_CONCURRENCY` from 1 to 128 (default 32). Admission happens
 before multipart parsing; a full admission limit returns HTTP 503. Metadata is
 limited to 2 KiB. Empty binary bodies are allowed. Duplicate, missing, extra,
 or misordered parts, encoded parts, and truncated multipart delimiters are
@@ -158,7 +158,7 @@ and revision IDs do not change.
 Revision GET and operation-lookup responses use `multipart/mixed`: a `metadata`
 JSON part containing `revision`, `record`, and `size`, followed by a binary
 `body` part. The server verifies the complete stored body before sending response
-headers. Two concurrent revision downloads are allowed; additional requests
+headers. Up to 128 concurrent revision downloads are allowed; additional requests
 receive HTTP 503. Reads retain the 1 GiB hard maximum when an upload limit is
 lowered. SDK buffers and the JSON metadata stay bounded independently of body
 size. Defaults remain 3 MiB for revisions and 256 MiB for blobs.
@@ -173,12 +173,11 @@ curl --fail-with-body -X PUT \
 ```
 
 Blob transfers up to 1 GiB stage data on local temporary storage. The service
-allows two concurrent transfers and verifies a whole blob before serving it,
-even for a range request. Reserve at least twice the verified blob size for the
-temporary directory. Larger blobs stream ranges directly from object storage
-after upload-time verification and do not need a full local copy. The Helm
-chart defaults to 2 GiB and exposes `artifact.tempStorageSize`; increase it when
-needed. Uploads have a 30-minute read deadline per request. Use ranged reads or
+allows up to 32 concurrent blob uploads and verifies a whole blob before serving
+it, even for a range request. Size the temporary directory for expected
+concurrent uploads and verified reads. Larger blobs stream ranges directly from
+object storage after upload-time verification and do not need a full local copy.
+Uploads have a 30-minute read deadline per request. Use ranged reads or
 a download URL when the gateway response limit is below the object size.
 Large reads pin the provider ETag or generation recorded at commit time when the
 provider exposes one. The service does not rehash the full object for every
@@ -186,8 +185,12 @@ range request. Enable bucket versioning or provider integrity features when
 storage-level corruption must also be detected. A large blob without commit
 metadata triggers one full verification before its first range response.
 
+Set `ARTIFACT_MEM_CACHE_BYTES` to control the total in-memory LRU cache budget
+for verified immutable records, small revision bodies, releases, and small
+blobs (default 32 MiB split across caches; set to `0` to disable).
+
 Set `ARTIFACT_BLOB_CACHE_BYTES` to a byte capacity from 0 to 64 GiB to enable
-a process-local verified blob cache. The default is 0 (disabled). Each miss
+a process-local verified disk blob cache. The default is 0 (disabled). Each miss
 fetches and verifies the complete body. Hits serve byte ranges from the verified
 local file without fetching the object again. Entries use LRU eviction; active
 readers retain their files. The cache uses a private temporary directory, trusts
@@ -340,34 +343,25 @@ Rhiza Local archives use a different format from the sealed HA archives
 accepted by Rhiza's generation-fork API. Do not pass a Local archive to that
 API or relabel it as an HA archive.
 
-The chart does not schedule that additional offline copy. Monitor Rhiza archive
-health and periodically verify recovery with the matching artifact bodies.
+Monitor Rhiza archive health and periodically verify recovery with the matching
+artifact bodies.
 
 ## Maintenance and release checks
 
-For a permanently retired cluster peer, first fence its writer, storage access,
-and in-flight requests. Keep that identity retired throughout recovery. Then
-send `POST /api/v1/maintenance/peers/{node-id}/recover` with JSON
-`{"writer_fenced":true}`. The endpoint refuses Local mode, self recovery, and
-peers still listed as voters; it uses the live node's existing Rhiza store.
-The boolean is an operator assertion, not proof of infrastructure fencing.
-This endpoint shares the service's trusted-network boundary and has no separate
-authentication. Membership inspection does not make an unfenced peer safe.
-Recovery is not automatically triggered by elapsed time or peer removal.
+In operator-managed HA clusters, retired-peer and quorum recovery are handled
+by the Rhiza operator (`Storage.enable_reconfiguration: true`), and
+`POST /api/v1/maintenance/peers/{node-id}/recover` returns `409 Conflict`.
+In local single-node mode, the same endpoint also returns `409 Conflict`.
 
-Metadata count metrics refresh at most once every 30 seconds. Failed refreshes
-report `galpi_metadata_stats_up 0` and retain prior values; use
-`galpi_metadata_stats_age_seconds` to detect stale data.
+Metadata count metrics refresh immediately when `WatchTables` observes changes
+to `galpi_journal_receipt` or `galpi_outbox`, and at least once every 30 seconds
+as a liveness check. Failed refreshes report `galpi_metadata_stats_up 0` and
+retain prior values; use `galpi_metadata_stats_age_seconds` to detect stale data.
 
 Image publication requires a successful `CI` push run on `main` for the exact
 tagged source commit. That workflow includes Go tests and the three-provider
 Floci contract. A PR-only run or successful run for another commit does not
 satisfy the gate.
-
-Retired-peer recovery requires Rhiza membership inspection. In operator-managed
-clusters, set `Storage.enable_reconfiguration: true` in the runtime profile;
-peer recovery is handled by the Rhiza operator rather than the standalone
-maintenance endpoint.
 
 Revision staging shares temporary storage with blob transfers and the optional
 blob cache. Reserve space for the admitted revision uploads, two largest stored

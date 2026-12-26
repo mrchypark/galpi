@@ -821,13 +821,17 @@ func (s *revisionStore) OpenRevision(ctx context.Context, workspace, product, do
 		return record, io.NopCloser(bytes.NewReader(cached)), int64(len(cached)), nil
 	}
 	if s.bodyCache != nil {
-		var largeBody io.ReadCloser
-		var largeSize int64
-		data, err := s.bodyFlight.Do(bodyCacheKey, func() ([]byte, error) {
+		var (
+			largeMu    sync.Mutex
+			largeBody  io.ReadCloser
+			largeSize  int64
+			leaderLeft bool
+		)
+		data, err := s.bodyFlight.Do(ctx, bodyCacheKey, func(flightCtx context.Context) ([]byte, error) {
 			if cached, ok := s.bodyCache.Get(bodyCacheKey); ok {
 				return cached, nil
 			}
-			body, size, err := s.openRevisionBody(ctx, record)
+			body, size, err := s.openRevisionBody(flightCtx, record)
 			if err != nil {
 				return nil, err
 			}
@@ -843,18 +847,38 @@ func (s *revisionStore) OpenRevision(ctx context.Context, workspace, product, do
 				s.bodyCache.Put(bodyCacheKey, b)
 				return b, nil
 			}
+			largeMu.Lock()
+			if leaderLeft {
+				largeMu.Unlock()
+				_ = body.Close()
+				return nil, nil
+			}
 			largeBody = body
 			largeSize = size
+			largeMu.Unlock()
 			return nil, nil
 		})
 		if err != nil {
+			largeMu.Lock()
+			leaderLeft = true
+			lb := largeBody
+			largeBody = nil
+			largeMu.Unlock()
+			if lb != nil {
+				_ = lb.Close()
+			}
 			return revision.RevisionRecord{}, nil, 0, err
 		}
 		if data != nil {
 			return record, io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		}
-		if largeBody != nil {
-			return record, largeBody, largeSize, nil
+		largeMu.Lock()
+		lb := largeBody
+		ls := largeSize
+		largeBody = nil
+		largeMu.Unlock()
+		if lb != nil {
+			return record, lb, ls, nil
 		}
 	}
 	body, size, err := s.openRevisionBody(ctx, record)
@@ -876,14 +900,14 @@ func (s *revisionStore) readRecord(ctx context.Context, workspace, product, docu
 			return record, nil
 		}
 	}
-	return s.recordFlight.Do(recCacheKey, func() (revision.RevisionRecord, error) {
+	return s.recordFlight.Do(ctx, recCacheKey, func(flightCtx context.Context) (revision.RevisionRecord, error) {
 		var record revision.RevisionRecord
 		if cached, ok := s.recordCache.Get(recCacheKey); ok {
 			if json.Unmarshal(cached, &record) == nil && record.Workspace == workspace && record.Product == product && record.Document == document {
 				return record, nil
 			}
 		}
-		rows, err := s.index.queryImmutable(ctx, `SELECT record FROM galpi_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, workspace, product, document, revisionID)
+		rows, err := s.index.queryImmutable(flightCtx, `SELECT record FROM galpi_revision_history WHERE workspace=? AND product=? AND document=? AND revision=?`, workspace, product, document, revisionID)
 		if err != nil {
 			return record, fmt.Errorf("read revision index: %w", err)
 		}

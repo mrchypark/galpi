@@ -1,7 +1,7 @@
 # Operator-managed embedded Galpi
 
 This directory contains example manifests for running Galpi as an embedded
-application inside the Rhiza operator's managed HA cluster (Rhiza v0.54.2),
+application inside the Rhiza operator's managed HA cluster (Rhiza v0.55.0),
 including embedded guarded recovery. Later Rhiza releases can change CRDs,
 RBAC, or guard semantics and must be re-validated before use. Direct local
 single-pod deployments use `deploy/local-example.yaml` instead.
@@ -13,20 +13,20 @@ Preserve the old cluster and export data logically before migration.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.54.2, installed in the same namespace
+- Rhiza operator and CRDs v0.55.0, installed in the same namespace
   as the `RhizaCluster` (the examples use `galpi`). By default the Rhiza
   operator chart watches its release namespace; for multi-namespace installs,
   set `watchNamespaces` (explicit comma-separated namespaces render RBAC and
   `ValidatingAdmissionPolicyBinding` in each listed namespace; `"*"` watches
   all namespaces and requires tenant namespaces to supply their own
   `rhiza-managed-host` ServiceAccount/RBAC), and tune `pollInterval` and
-  `concurrency` as needed. The v0.54.2
+  `concurrency` as needed. The v0.55.0
   chart renders `repository:tag` and has no digest value, so render it and pin
   the operator image to a digest before applying:
 
   ```sh
   helm template rhiza <rhiza-operator-chart> -n galpi --include-crds |
-    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.54.2|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
+    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.55.0|ghcr.io/mrchypark/rhiza-operator@sha256:<operator-image-digest>|g" |
     kubectl apply --server-side -f -
   kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
   kubectl -n galpi get deploy rhiza-operator \
@@ -71,13 +71,16 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
 ## Install
 
 1. Copy `runtime-profile.example.json` outside the repository and replace
-   every placeholder. Rhiza v0.54.2 uses top-level `WriterImage`, `Service`,
-   `Policy`, and optional `TmpSizeLimitMiB` fields (replacing the earlier
-   `EmbeddedRuntime` and `GuardOnly` nesting), and supports
+   every placeholder. Rhiza v0.55.0 uses top-level `WriterImage`, `Service`,
+   `Policy`, and optional `TmpSizeLimitMiB` fields, supports
    `Storage.objstore_archive_compression: true` with
    `Storage.objstore_archive_inline: true` (`inline-s2-v1`, creation-time only)
    to inline small S2-compressed batches and avoid extra object-store PUTs on
-   `before-ack` writes. Use the identical Galpi image digest for `WriterImage`
+   `before-ack` writes, enables multi-batch `before-ack` epoch pipelining with
+   parallel WAL+S3 barriers and parallel S3 extent uploads (optional tuning
+   fields: `objstore_flush_max_slots`, `objstore_flush_max_bytes`,
+   `wal_group_commit_delay`), and supports NoPVC sidecar/`podTemplate`
+   blue-green rollouts. Use the identical Galpi image digest for `WriterImage`
    and the CR container. Create the immutable Secret:
 
    ```sh
@@ -120,7 +123,7 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
 
 ## Scaling
 
-Apply the v0.54.2 CRDs, operator RBAC and supplemental RBAC first. The
+Apply the v0.55.0 CRDs, operator RBAC and supplemental RBAC first. The
 managed host reads the named Service to check for recovery requests.
 Keep `enable_reconfiguration` enabled. Scale only the RhizaCluster.
 
