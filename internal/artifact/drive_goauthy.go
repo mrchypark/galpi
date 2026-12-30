@@ -26,6 +26,7 @@ const driveGoauthyDeliveryLimit = 16 << 10
 var errDriveGoauthyRetryable = errors.New("drive goauthy: credential recovery is retryable")
 
 type driveGoauthyConfig struct {
+	AuthMode             string   `json:"auth_mode,omitempty"`
 	Issuer               string   `json:"issuer"`
 	GrantID              string   `json:"grant_id"`
 	ProviderID           string   `json:"provider_id"`
@@ -63,9 +64,12 @@ func newDriveGoauthyClient(c driveGoauthyConfig) (*http.Client, error) {
 	if e != nil || !validDriveGoauthyConfig(c) {
 		return nil, errors.New("drive goauthy: invalid configuration")
 	}
-	key, e := loadDriveGoauthyKey(c.DPoPKeyFile)
-	if e != nil {
-		return nil, errors.New("drive goauthy: invalid DPoP key")
+	var key *driveGoauthyKey
+	if c.AuthMode != "client_credentials" {
+		key, e = loadDriveGoauthyKey(c.DPoPKeyFile)
+		if e != nil {
+			return nil, errors.New("drive goauthy: invalid DPoP key")
+		}
 	}
 	now := c.now
 	if now == nil {
@@ -76,7 +80,12 @@ func newDriveGoauthyClient(c driveGoauthyConfig) (*http.Client, error) {
 	if wait == nil {
 		wait = driveGoauthyWait
 	}
-	t := &driveGoauthyRoundTripper{cfg: c, issuer: issuer, key: key, now: now, wait: wait, google: driveGoauthyBaseTransport(c.googleTransport), issuerClient: &http.Client{Transport: driveGoauthyBaseTransport(c.issuerTransport), Timeout: 10 * time.Second, CheckRedirect: driveGoauthyRejectRedirect}, gate: make(chan struct{}, 1), lastVersion: c.CredentialVersion}
+	timeout := 10 * time.Second
+	if c.AuthMode == "client_credentials" {
+		// A managed delivery can wait for the provider exchange and its durable commit.
+		timeout = 30 * time.Second
+	}
+	t := &driveGoauthyRoundTripper{cfg: c, issuer: issuer, key: key, now: now, wait: wait, google: driveGoauthyBaseTransport(c.googleTransport), issuerClient: &http.Client{Transport: driveGoauthyBaseTransport(c.issuerTransport), Timeout: timeout, CheckRedirect: driveGoauthyRejectRedirect}, gate: make(chan struct{}, 1), lastVersion: c.CredentialVersion}
 	return &http.Client{Transport: t, CheckRedirect: driveGoauthyRejectRedirect}, nil
 }
 func (t *driveGoauthyRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -122,7 +131,7 @@ func (t *driveGoauthyRoundTripper) credential(ctx context.Context) (string, erro
 	if e != nil {
 		return "", e
 	}
-	if status == 404 {
+	if status == 404 && t.cfg.AuthMode != "client_credentials" {
 		v, status, e = t.recoverCredential(ctx, d)
 		if e != nil {
 			return "", e
@@ -191,7 +200,12 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 	if t.delegation != "" && t.delegationExpiry.After(t.now()) {
 		return t.delegation, nil
 	}
-	subject, e := readDriveGoauthyToken(t.cfg.SubjectTokenFile)
+	workload := t.cfg.AuthMode == "client_credentials"
+	var subject string
+	var e error
+	if !workload {
+		subject, e = readDriveGoauthyToken(t.cfg.SubjectTokenFile)
+	}
 	if e != nil {
 		return "", driveGoauthyContextError(ctx)
 	}
@@ -203,9 +217,17 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 	u.Path = strings.TrimRight(u.Path, "/") + "/oidc/token"
 	u.RawPath = ""
 	form := url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:token-exchange"}, "subject_token": {subject}, "subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"}, "scope": {"goauthy.connections.use"}, "resource": {t.cfg.Resource}}
+	tokenType := "DPoP"
+	if workload {
+		tokenType = "Bearer"
+		form = url.Values{"grant_type": {"client_credentials"}, "scope": {"goauthy.connections.use"}, "resource": {t.cfg.Resource}}
+	}
 	nonce := ""
 	for i := 0; i < 2; i++ {
-		proof, e := t.key.sign("POST", u.String(), nonce, "", t.now())
+		var proof string
+		if !workload {
+			proof, e = t.key.sign("POST", u.String(), nonce, "", t.now())
+		}
 		if e != nil {
 			return "", errors.New("drive goauthy: DPoP proof failed")
 		}
@@ -215,7 +237,9 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 		}
 		r.Header = http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}
 		r.SetBasicAuth(url.QueryEscape(t.cfg.ConsumerClientID), url.QueryEscape(secret))
-		r.Header.Set("DPoP", proof)
+		if !workload {
+			r.Header.Set("DPoP", proof)
+		}
 		started := t.now()
 		resp, e := t.issuerClient.Do(r)
 		if e != nil {
@@ -229,7 +253,7 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 		var tokenError struct {
 			Error string `json:"error"`
 		}
-		if resp.StatusCode == 400 && i == 0 && json.Unmarshal(body, &tokenError) == nil && tokenError.Error == "use_dpop_nonce" && validDriveGoauthyToken(resp.Header.Get("DPoP-Nonce")) {
+		if !workload && resp.StatusCode == 400 && i == 0 && json.Unmarshal(body, &tokenError) == nil && tokenError.Error == "use_dpop_nonce" && validDriveGoauthyToken(resp.Header.Get("DPoP-Nonce")) {
 			nonce = resp.Header.Get("DPoP-Nonce")
 			continue
 		}
@@ -238,11 +262,14 @@ func (t *driveGoauthyRoundTripper) delegationToken(ctx context.Context) (string,
 			TokenType   string `json:"token_type"`
 			ExpiresIn   int64  `json:"expires_in"`
 		}
-		if resp.StatusCode != 200 || json.Unmarshal(body, &x) != nil || x.TokenType != "DPoP" || !validDriveGoauthyToken(x.AccessToken) || x.ExpiresIn < 1 || x.ExpiresIn > int64(time.Duration(^uint64(0)>>1)/time.Second) {
+		if resp.StatusCode != 200 || json.Unmarshal(body, &x) != nil || !strings.EqualFold(x.TokenType, tokenType) || !validDriveGoauthyToken(x.AccessToken) || x.ExpiresIn < 1 || x.ExpiresIn > int64(time.Duration(^uint64(0)>>1)/time.Second) {
 			return "", errors.New("drive goauthy: token exchange was rejected")
 		}
 		t.delegation = x.AccessToken
 		t.delegationExpiry = started.Add(time.Duration(x.ExpiresIn) * time.Second)
+		if workload {
+			t.delegationExpiry = t.delegationExpiry.Add(-min(30*time.Second, time.Duration(x.ExpiresIn)*time.Second/10))
+		}
 		t.subjectHash = sha256.Sum256([]byte(subject))
 		return t.delegation, nil
 	}
@@ -314,16 +341,20 @@ func (t *driveGoauthyRoundTripper) call(ctx context.Context, m, p, d string, b i
 	u := *t.issuer
 	u.Path = strings.TrimRight(u.Path, "/") + p
 	u.RawPath = ""
-	proof, e := t.key.sign(m, u.String(), "", d, t.now())
-	if e != nil {
-		return nil, errors.New("drive goauthy: DPoP proof failed")
-	}
 	r, e := http.NewRequestWithContext(ctx, m, u.String(), b)
 	if e != nil {
 		return nil, e
 	}
-	r.Header = http.Header{"Authorization": {"DPoP " + d}}
-	r.Header.Set("DPoP", proof)
+	if t.cfg.AuthMode == "client_credentials" {
+		r.Header.Set("Authorization", "Bearer "+d)
+	} else {
+		proof, e := t.key.sign(m, u.String(), "", d, t.now())
+		if e != nil {
+			return nil, errors.New("drive goauthy: DPoP proof failed")
+		}
+		r.Header.Set("Authorization", "DPoP "+d)
+		r.Header.Set("DPoP", proof)
+	}
 	if b != nil {
 		r.Header.Set("Content-Type", "application/json")
 	}
@@ -389,7 +420,19 @@ func driveGoauthyIssuerURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 func validDriveGoauthyConfig(c driveGoauthyConfig) bool {
-	if c.GrantID == "" || !validDriveGoauthyGrantID(c.GrantID) || c.ProviderID == "" || c.ConnectionGeneration == "" || c.AccountID == "" || c.Resource == "" || c.ConsumerClientID == "" || c.SubjectTokenFile == "" || c.ClientSecretFile == "" || c.DPoPKeyFile == "" || c.CredentialVersion < 1 {
+	switch c.AuthMode {
+	case "client_credentials":
+		if c.SubjectTokenFile != "" || c.DPoPKeyFile != "" {
+			return false
+		}
+	case "", "token_exchange":
+		if c.SubjectTokenFile == "" || c.DPoPKeyFile == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	if c.GrantID == "" || !validDriveGoauthyGrantID(c.GrantID) || c.ProviderID == "" || c.ConnectionGeneration == "" || c.AccountID == "" || c.Resource == "" || c.ConsumerClientID == "" || c.ClientSecretFile == "" || c.CredentialVersion < 1 {
 		return false
 	}
 	for _, v := range []string{c.GrantID, c.ProviderID, c.ConnectionGeneration, c.AccountID, c.Resource, c.ConsumerClientID, c.SubjectTokenFile, c.ClientSecretFile, c.DPoPKeyFile} {
