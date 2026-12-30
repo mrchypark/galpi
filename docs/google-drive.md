@@ -36,6 +36,27 @@ fields use this shape:
 Use the folder's actual opaque ID. The `root` alias is not accepted because
 returned parent IDs must match the durable mapping exactly.
 
+### Service account mode
+
+For an unattended worker, set `goauthy.auth_mode` to `client_credentials`.
+Remove `subject_token_file` and `dpop_key_file` from the example. Set
+`consumer_client_id` and `client_secret_file` for a confidential service
+account. Keep the issuer, resource, grant, account, scopes, generation and
+credential version pins. The owner must explicitly allow unattended access on
+this specific OAuth credential-delivery grant. To use automatic refresh, enable
+the provider's on-demand policy and separately grant refresh permission.
+
+Galpi obtains a short-lived service token, then requests a credential for each
+Drive operation. GoAuthy handles provider refresh. A rejected delivery stops
+the operation. There is no user-token or manual-refresh fallback. A new grant
+or reconnection can require updated pins. Keep the client secret in a
+read-only Secret and never store provider tokens in Galpi.
+
+### User token exchange mode
+
+The following instructions apply when `auth_mode` is absent or set to
+`token_exchange`.
+
 Mount both Secrets as read-only directories at `/etc/artifact/drive` and
 `/etc/artifact/goauthy` in the Galpi pod spec. The
 configuration Secret provides `drive.json`. The authentication Secret is

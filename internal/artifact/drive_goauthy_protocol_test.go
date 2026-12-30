@@ -479,3 +479,63 @@ func TestDriveGoauthyProtocolRejectsRedirects(t *testing.T) {
 		})
 	}
 }
+
+func TestDriveGoauthyClientCredentials(t *testing.T) {
+	f := newDriveGoauthyProtocolFixture(t)
+	f.cfg.AuthMode = "client_credentials"
+	if validDriveGoauthyConfig(f.cfg) {
+		t.Fatal("mixed service and user credentials")
+	}
+	f.cfg.SubjectTokenFile = ""
+	f.cfg.DPoPKeyFile = ""
+	f.cfg.now = func() time.Time { return f.now }
+	var tokenCalls, deliveries, driveCalls int
+	f.cfg.issuerTransport = driveGoauthyProtocolRT(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("DPoP") != "" {
+			t.Fatal("unexpected DPoP key")
+		}
+		switch r.URL.Path {
+		case "/base/oidc/token":
+			f.verifyBasic(t, r)
+			tokenCalls++
+			if r.ParseForm() != nil || len(r.PostForm) != 3 || r.Form.Get("grant_type") != "client_credentials" || r.Form.Get("resource") != f.cfg.Resource || r.Form.Get("scope") != "goauthy.connections.use" {
+				t.Fatal("invalid service request")
+			}
+			return driveGoauthyProtocolResponse(200, `{"access_token":"service-token","token_type":"Bearer","expires_in":60}`, nil), nil
+		case "/base/auth/v1/connection-grants/grant-01/credential":
+			deliveries++
+			if r.Header.Get("Authorization") != "Bearer service-token" {
+				t.Fatal("wrong service authorization")
+			}
+			if deliveries == 4 {
+				return driveGoauthyProtocolResponse(404, "", nil), nil
+			}
+			return driveGoauthyProtocolResponse(200, f.delivery("google-token", 6), nil), nil
+		default:
+			t.Fatal("unexpected manual refresh or fallback")
+			return nil, nil
+		}
+	})
+	f.cfg.googleTransport = driveGoauthyProtocolRT(func(r *http.Request) (*http.Response, error) {
+		driveCalls++
+		if r.Header.Get("Authorization") != "Bearer google-token" {
+			t.Fatal("wrong upstream credential")
+		}
+		return driveGoauthyProtocolResponse(200, `{"ids":["id"]}`, nil), nil
+	})
+	client, err := newDriveGoauthyClient(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if i == 2 {
+			f.now = f.now.Add(56 * time.Second)
+		}
+		if err := driveGoauthyProtocolGenerateIDs(t, client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = driveGoauthyProtocolGenerateIDs(t, client); err == nil || tokenCalls != 2 || deliveries != 4 || driveCalls != 3 {
+		t.Fatalf("service=%d delivery=%d drive=%d", tokenCalls, deliveries, driveCalls)
+	}
+}
