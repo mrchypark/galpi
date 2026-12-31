@@ -157,10 +157,16 @@ func TestDriveBodiesFailClosedAndVerifyImmutableBytes(t *testing.T) {
 	f = server.files[m.ID]
 	f.body = body
 	server.files[m.ID] = f
-	server.metadata = func(f driveTestFile) driveTestFile { f.mime = "text/plain"; return f }
+	server.metadata = func(f driveTestFile) driveTestFile { f.mime = "application/vnd.google-apps.document"; return f }
 	server.mu.Unlock()
 	if _, err := objects.Get(context.Background(), key); err == nil || !strings.Contains(err.Error(), "metadata differs") {
-		t.Fatalf("mime mismatch error=%v", err)
+		t.Fatalf("google-apps mime mismatch error=%v", err)
+	}
+	server.mu.Lock()
+	server.metadata = func(f driveTestFile) driveTestFile { f.mime = "audio/x-wav"; return f }
+	server.mu.Unlock()
+	if got, err := objects.Get(context.Background(), key); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("sniffed binary mime failed: got=%q err=%v", got, err)
 	}
 	server.mu.Lock()
 	server.metadata = func(f driveTestFile) driveTestFile { f.parents = []string{"other-folder"}; return f }
