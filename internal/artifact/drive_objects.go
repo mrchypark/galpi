@@ -247,7 +247,7 @@ func (s *driveRevisionObjects) bodyMetadata(ctx context.Context, key string, raw
 	if err != nil {
 		return driveBodyMapping{}, driveStorageError(ctx, "metadata", err)
 	}
-	if meta.Id != m.ID || meta.Trashed || meta.MimeType != "application/octet-stream" || meta.Size != m.Size || len(meta.Parents) != 1 || meta.Parents[0] != m.Folder {
+	if meta.Id != m.ID || meta.Trashed || meta.MimeType == "" || strings.HasPrefix(meta.MimeType, "application/vnd.google-apps.") || meta.Size != m.Size || len(meta.Parents) != 1 || meta.Parents[0] != m.Folder {
 		return driveBodyMapping{}, errors.New("Drive body metadata differs from its immutable mapping")
 	}
 	return m, nil
