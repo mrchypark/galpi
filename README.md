@@ -88,7 +88,7 @@ counts in Prometheus text format. Probe and metrics requests are excluded.
 `galpi_metadata_stats_up` reports whether the metadata counts were read
 successfully.
 
-### Rhiza v0.55.1 and operator-managed deployments
+### Rhiza Core v0.57.0 and operator-managed deployments
 
 Use fresh local directories and archive prefixes for new clusters.
 
