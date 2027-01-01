@@ -117,6 +117,9 @@ func runArtifactService(ctx context.Context, started time.Time, store *rhizaStor
 		return err
 	}
 	defer blobHandler.Close()
+	if dc, ok := blobHandler.(interface{ diskCache() *blobCache }); ok {
+		index.diskCache = dc.diskCache()
+	}
 	var verifyBlob func(context.Context, string, string) (int64, error)
 	if statter, ok := blobHandler.(interface {
 		statBlob(context.Context, string, string) (int64, error)
@@ -131,7 +134,12 @@ func runArtifactService(ctx context.Context, started time.Time, store *rhizaStor
 	api.Handle("/api/v1/blobs/", blobHandler)
 	api.Handle("/api/v1/maintenance/peers/", peerRecoveryHTTPHandler(index))
 	api.Handle("/", handler)
-	handler = api
+	peerCtx, peerCancel := context.WithCancel(ctx)
+	defer peerCancel()
+	handler, err = wrapWithPeerCache(peerCtx, strings.TrimSpace(os.Getenv("ARTIFACT_LISTEN")), api)
+	if err != nil {
+		return err
+	}
 	handler = store.guardProbeHandler(handler)
 	// Managed Pods become voters asynchronously. Their readiness probe reports
 	// the real state; direct modes keep the fail-fast startup check.
@@ -184,6 +192,9 @@ func runArtifactService(ctx context.Context, started time.Time, store *rhizaStor
 
 func validateArtifactRuntimeConfig(cfg rhiza.Config, objectPrefix string) error {
 	if err := validateArtifactBlobCacheConfig(); err != nil {
+		return err
+	}
+	if err := validatePeerCacheConfig(strings.TrimSpace(os.Getenv("ARTIFACT_LISTEN"))); err != nil {
 		return err
 	}
 	if _, err := revisionUploadRuntimeLimitsFromEnv(); err != nil {

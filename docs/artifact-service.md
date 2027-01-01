@@ -190,14 +190,32 @@ for verified immutable records, small revision bodies, releases, and small
 blobs (default 32 MiB split across caches; set to `0` to disable).
 
 Set `ARTIFACT_BLOB_CACHE_BYTES` to a byte capacity from 0 to 64 GiB to enable
-a process-local verified disk blob cache. The default is 0 (disabled). Each miss
-fetches and verifies the complete body. Hits serve byte ranges from the verified
-local file without fetching the object again. Entries use LRU eviction; active
-readers retain their files. The cache uses a private temporary directory, trusts
-no files from earlier processes, and is removed on shutdown. Reserve temporary
-space for the cache capacity plus twice the largest stored blob. Cache hits do
-not check for later remote corruption; they return the previously verified
-immutable content.
+a process-local verified disk LRU cache shared by blobs and large immutable
+revision bodies. The default is 0 (disabled). Set `ARTIFACT_DISK_CACHE_DIR`
+(e.g. a dedicated `emptyDir` mounted at `/var/cache/galpi`) to isolate cached
+files from `/tmp` upload spools. Each miss fetches and verifies the complete
+body. Hits serve byte ranges from the verified local file without fetching the
+object again. Entries use LRU eviction; active readers retain their files. The
+cache uses a private temporary directory, trusts no files from earlier
+processes, and is removed on shutdown. Reserve cache storage for the configured
+capacity plus active concurrent downloads. Cache hits do not check for later
+remote corruption; they return the previously verified immutable content.
+
+In HA clusters without a consistent-hashing frontend proxy, enable self-relaying
+peer cache routing via `pkg/peercache` by setting:
+- `ARTIFACT_PEER_CACHE_SERVICE`: Kubernetes Headless Service DNS name (or
+  `ARTIFACT_PEER_CACHE_PEERS` for a comma-separated static list)
+- `ARTIFACT_PEER_CACHE_SELF` (or `POD_IP`): this Pod's HTTP base URL (required
+  when peer cache routing is enabled)
+- `ARTIFACT_PEER_CACHE_REFRESH`: optional discovery interval (`1s`–`5m`, default `5s`)
+
+Immutable `GET` reads (`/api/v1/blobs/workspaces/{ws}/{sha256}`,
+`/api/v1/artifact/workspaces/{ws}/collections/{col}/blobs/{sha256}`, and
+`/api/v1/artifact/workspaces/{ws}/collections/{col}/artifacts/{name}/revisions/{rev}`)
+are consistently hashed to one owning Pod with 1-hop loop protection
+(`X-PeerCache-Hop: 1`) and transparent local fallback if the owning peer fails
+before sending headers. External reverse proxies or ingresses in front of Galpi
+should strip client-supplied `X-PeerCache-Hop` headers.
 
 
 ## Persistence and recovery

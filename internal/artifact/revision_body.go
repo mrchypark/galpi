@@ -24,13 +24,17 @@ type stagedRevisionBody struct {
 }
 
 func stageRevisionBody(ctx context.Context, reader io.Reader, limit int64) (*stagedRevisionBody, error) {
+	return stageRevisionBodyIn(ctx, reader, limit, "")
+}
+
+func stageRevisionBodyIn(ctx context.Context, reader io.Reader, limit int64, dir string) (*stagedRevisionBody, error) {
 	if reader == nil || limit < 1 || limit > maxConfiguredBodyBytes {
 		return nil, errors.New("invalid revision body staging input")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := os.CreateTemp("", "galpi-revision-*")
+	file, err := os.CreateTemp(dir, "galpi-revision-*")
 	if err != nil {
 		return nil, fmt.Errorf("create revision temporary file: %w", err)
 	}

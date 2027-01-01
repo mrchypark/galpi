@@ -114,6 +114,13 @@ func (h *blobHTTPHandler) Close() error {
 	return h.cache.Close()
 }
 
+func (h *blobHTTPHandler) diskCache() *blobCache {
+	if h == nil {
+		return nil
+	}
+	return h.cache
+}
+
 // statBlob verifies that an immutable blob exists in the workspace blob store
 // and returns its byte size.
 func (h *blobHTTPHandler) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
