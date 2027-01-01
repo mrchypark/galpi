@@ -35,8 +35,9 @@ func NewHashRing(virtualNodes int) *HashRing {
 }
 
 // SetNodes atomically replaces the ring's membership with the normalized set
-// of non-empty peer addresses.
-func (h *HashRing) SetNodes(addrs []string) {
+// of non-empty peer addresses, returning the sorted slices of added and
+// removed peer addresses (both nil if membership did not change).
+func (h *HashRing) SetNodes(addrs []string) (added, removed []string) {
 	normalized := make(map[string]struct{}, len(addrs))
 	for _, addr := range addrs {
 		addr = normalizePeerAddr(addr)
@@ -48,9 +49,22 @@ func (h *HashRing) SetNodes(addrs []string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if equalStringSets(h.nodes, normalized) {
-		return
+		return nil, nil
 	}
+	for n := range normalized {
+		if _, existed := h.nodes[n]; !existed {
+			added = append(added, n)
+		}
+	}
+	for n := range h.nodes {
+		if _, stillPresent := normalized[n]; !stillPresent {
+			removed = append(removed, n)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
 	h.rebuildLocked(normalized)
+	return added, removed
 }
 
 // AddNodes adds one or more peer addresses to the ring.

@@ -8,9 +8,12 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/minio/minio-go/v7 v7.4.1
+	github.com/mrchypark/galpi/pkg/peercache v0.1.0
 	github.com/mrchypark/rhiza v0.57.0
 	google.golang.org/api v0.319.0
 )
+
+replace github.com/mrchypark/galpi/pkg/peercache => ./pkg/peercache
 
 require (
 	cel.dev/expr v0.27.0 // indirect

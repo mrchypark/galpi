@@ -37,6 +37,36 @@ type RelayConfig struct {
 	HealthTTL     time.Duration
 	HealthTimeout time.Duration
 	Transport     *http.Transport
+
+	// IsFromPeer optionally determines whether an incoming request already
+	// arrived from another peer (preventing forwarding loops and header
+	// spoofing when backed by a shared secret/token). When nil, Relay checks
+	// whether HopHeader is non-empty. Callers using a secret header should
+	// compare it in constant time and strip it before forwarding to external
+	// upstreams.
+	IsFromPeer func(r *http.Request) bool
+
+	// Rewrite optionally customizes the outbound proxy request after Relay
+	// applies target URL, Host, and HopHeader (e.g. preserving X-Forwarded-*
+	// headers or injecting internal auth/tracing headers).
+	Rewrite func(pr *httputil.ProxyRequest, targetPeer string)
+
+	// ShouldFallback optionally decides whether a mid-flight proxy failure
+	// (after dispatching to targetPeer, before response headers are written)
+	// may fall back to the local handler. When nil, only idempotent GET and
+	// HEAD requests fall back; other methods return 502 Bad Gateway to avoid
+	// duplicate writes or consumed request bodies.
+	ShouldFallback func(r *http.Request) bool
+
+	// OnForward is optionally invoked right before forwarding a request to
+	// targetPeer (useful for metrics/tracing labels).
+	OnForward func(r *http.Request, targetPeer string)
+
+	// OnFallback is optionally invoked when Relay falls back to the local
+	// handler (due to an unhealthy peer, invalid target URL, or transport
+	// error). err is nil when falling back because the peer failed its health
+	// probe.
+	OnFallback func(r *http.Request, targetPeer string, err error)
 }
 
 // RelayStats reports cumulative routing counters for observability.
@@ -45,6 +75,7 @@ type RelayStats struct {
 	Local       uint64
 	Fallbacks   uint64
 	LoopSkipped uint64
+	Errors      uint64
 }
 
 type peerHealthState struct {
@@ -61,15 +92,20 @@ type healthFlight struct {
 // loop prevention, cached peer liveness probes, and transparent local fallback
 // when an owning peer fails before writing response headers.
 type Relay struct {
-	selfAddr      string
-	ring          *HashRing
-	keyFunc       KeyFunc
-	hopHeader     string
-	healthPath    string
-	healthTTL     time.Duration
-	healthTimeout time.Duration
-	transport     *http.Transport
-	healthClient  *http.Client
+	selfAddr       string
+	ring           *HashRing
+	keyFunc        KeyFunc
+	hopHeader      string
+	healthPath     string
+	healthTTL      time.Duration
+	healthTimeout  time.Duration
+	transport      *http.Transport
+	healthClient   *http.Client
+	isFromPeer     func(r *http.Request) bool
+	rewrite        func(pr *httputil.ProxyRequest, targetPeer string)
+	shouldFallback func(r *http.Request) bool
+	onForward      func(r *http.Request, targetPeer string)
+	onFallback     func(r *http.Request, targetPeer string, err error)
 
 	healthMu     sync.Mutex
 	peerHealth   map[string]peerHealthState
@@ -79,6 +115,7 @@ type Relay struct {
 	local       atomic.Uint64
 	fallbacks   atomic.Uint64
 	loopSkipped atomic.Uint64
+	errors      atomic.Uint64
 }
 
 // NewRelay constructs a Relay from cfg.
@@ -105,15 +142,30 @@ func NewRelay(cfg RelayConfig) *Relay {
 	if transport == nil {
 		transport = defaultRelayTransport()
 	}
+	isFromPeer := cfg.IsFromPeer
+	if isFromPeer == nil {
+		isFromPeer = func(r *http.Request) bool {
+			return r.Header.Get(hopHeader) != ""
+		}
+	}
+	shouldFallback := cfg.ShouldFallback
+	if shouldFallback == nil {
+		shouldFallback = defaultShouldFallback
+	}
 	return &Relay{
-		selfAddr:      normalizePeerAddr(cfg.SelfAddr),
-		ring:          cfg.Ring,
-		keyFunc:       cfg.KeyFunc,
-		hopHeader:     hopHeader,
-		healthPath:    healthPath,
-		healthTTL:     healthTTL,
-		healthTimeout: healthTimeout,
-		transport:     transport,
+		selfAddr:       normalizePeerAddr(cfg.SelfAddr),
+		ring:           cfg.Ring,
+		keyFunc:        cfg.KeyFunc,
+		hopHeader:      hopHeader,
+		healthPath:     healthPath,
+		healthTTL:      healthTTL,
+		healthTimeout:  healthTimeout,
+		transport:      transport,
+		isFromPeer:     isFromPeer,
+		rewrite:        cfg.Rewrite,
+		shouldFallback: shouldFallback,
+		onForward:      cfg.OnForward,
+		onFallback:     cfg.OnFallback,
 		healthClient: &http.Client{
 			Transport: transport,
 			Timeout:   healthTimeout,
@@ -121,6 +173,10 @@ func NewRelay(cfg RelayConfig) *Relay {
 		peerHealth:   make(map[string]peerHealthState),
 		healthFlight: make(map[string]*healthFlight),
 	}
+}
+
+func defaultShouldFallback(r *http.Request) bool {
+	return r.Method == http.MethodGet || r.Method == http.MethodHead
 }
 
 func defaultRelayTransport() *http.Transport {
@@ -143,6 +199,7 @@ func (rl *Relay) Stats() RelayStats {
 		Local:       rl.local.Load(),
 		Fallbacks:   rl.fallbacks.Load(),
 		LoopSkipped: rl.loopSkipped.Load(),
+		Errors:      rl.errors.Load(),
 	}
 }
 
@@ -153,7 +210,7 @@ func (rl *Relay) Wrap(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(rl.hopHeader) != "" {
+		if rl.isFromPeer(r) {
 			rl.loopSkipped.Add(1)
 			rl.local.Add(1)
 			next.ServeHTTP(w, r)
@@ -174,6 +231,9 @@ func (rl *Relay) Wrap(next http.Handler) http.Handler {
 		if !rl.isPeerAlive(r.Context(), peer) {
 			if r.Context().Err() != nil {
 				return
+			}
+			if rl.onFallback != nil {
+				rl.onFallback(r, peer, nil)
 			}
 			rl.fallbacks.Add(1)
 			rl.local.Add(1)
@@ -206,10 +266,17 @@ func (w *headerTrackingWriter) Unwrap() http.ResponseWriter {
 func (rl *Relay) forward(w http.ResponseWriter, r *http.Request, targetPeer string, fallback http.Handler) {
 	targetURL, err := url.Parse(targetPeer)
 	if err != nil {
+		if rl.onFallback != nil {
+			rl.onFallback(r, targetPeer, err)
+		}
 		rl.fallbacks.Add(1)
 		rl.local.Add(1)
 		fallback.ServeHTTP(w, r)
 		return
+	}
+
+	if rl.onForward != nil {
+		rl.onForward(r, targetPeer)
 	}
 
 	tw := &headerTrackingWriter{ResponseWriter: w}
@@ -221,8 +288,11 @@ func (rl *Relay) forward(w http.ResponseWriter, r *http.Request, targetPeer stri
 			pr.SetURL(targetURL)
 			pr.Out.Host = pr.In.Host
 			pr.Out.Header.Set(rl.hopHeader, "1")
+			if rl.rewrite != nil {
+				rl.rewrite(pr, targetPeer)
+			}
 		},
-		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
 			errored = true
 			if r.Context().Err() != nil {
 				// Client canceled/disconnected; do not mark a healthy peer down.
@@ -230,12 +300,21 @@ func (rl *Relay) forward(w http.ResponseWriter, r *http.Request, targetPeer stri
 			}
 			rl.markPeerDown(targetPeer)
 			if !tw.wroteHeader {
-				fellBack = true
-				rl.fallbacks.Add(1)
-				rl.local.Add(1)
-				fallback.ServeHTTP(w, r)
+				if rl.shouldFallback(r) {
+					fellBack = true
+					if rl.onFallback != nil {
+						rl.onFallback(r, targetPeer, proxyErr)
+					}
+					rl.fallbacks.Add(1)
+					rl.local.Add(1)
+					fallback.ServeHTTP(w, r)
+					return
+				}
+				rl.errors.Add(1)
+				http.Error(rw, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 				return
 			}
+			rl.errors.Add(1)
 		},
 	}
 
