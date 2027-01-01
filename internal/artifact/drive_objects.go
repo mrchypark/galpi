@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -259,6 +260,37 @@ func (s *driveRevisionObjects) statBody(ctx context.Context, key string, raw boo
 		return 0, err
 	}
 	return m.Size, nil
+}
+
+// verifyNativeBodySHA256 checks Google Drive's server-computed sha256Checksum
+// metadata so large resumable uploads can verify integrity without downloading
+// the entire file back from Drive. Returns (false, nil) when the Drive server
+// omits sha256Checksum so callers fall back to streaming verification.
+func (s *driveRevisionObjects) verifyNativeBodySHA256(ctx context.Context, key string, raw bool, sha256Hex string, size int64) (bool, error) {
+	wantBytes, err := hex.DecodeString(strings.TrimSpace(sha256Hex))
+	if err != nil || len(wantBytes) != 32 {
+		return false, errors.New("invalid expected sha256 hex digest")
+	}
+	m, err := s.loadMapping(ctx, key, raw)
+	if err != nil {
+		return false, err
+	}
+	meta, err := s.service.Files.Get(m.ID).SupportsAllDrives(true).Fields("id,size,mimeType,parents,trashed,sha256Checksum").Context(ctx).Do()
+	if err != nil {
+		return false, driveStorageError(ctx, "metadata", err)
+	}
+	if meta.Id != m.ID || meta.Trashed || meta.MimeType == "" || strings.HasPrefix(meta.MimeType, "application/vnd.google-apps.") || meta.Size != m.Size || meta.Size != size || len(meta.Parents) != 1 || meta.Parents[0] != m.Folder {
+		return false, errors.New("Drive body metadata differs from its immutable mapping")
+	}
+	got := strings.TrimSpace(meta.Sha256Checksum)
+	if got == "" {
+		return false, nil
+	}
+	gotBytes, err := hex.DecodeString(got)
+	if err != nil || len(gotBytes) != 32 || subtle.ConstantTimeCompare(gotBytes, wantBytes) != 1 {
+		return false, errors.New("Drive native sha256 mismatch")
+	}
+	return true, nil
 }
 
 func (s *driveRevisionObjects) PutReaderIfAbsent(ctx context.Context, key string, body io.ReadSeeker, size int64) error {

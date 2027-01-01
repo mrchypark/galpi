@@ -187,6 +187,34 @@ type blobFinalDeleter interface {
 	deleteFinalBlob(context.Context, string, string) error
 }
 
+// nativeSHA256Verifier is optionally implemented by storage providers (e.g. S3)
+// that can cryptographically prove full-object SHA-256 server-side without
+// downloading staged bytes back into Galpi. Returning (false, "", nil) falls
+// back to streaming readback verification. When verified is true, etag is the
+// verified object's ETag (if available) for conditional copy pinning.
+type nativeSHA256Verifier interface {
+	verifyNativeSHA256(ctx context.Context, stagedKey, sha256Hex string, size int64) (verified bool, etag string, err error)
+}
+
+// conditionalStagedPublisher is optionally implemented by storage providers
+// (e.g. S3) that can atomically pin publish copy to the verified staging ETag
+// (x-amz-copy-source-if-match) to prevent verify-to-publish TOCTOU overwrites.
+type conditionalStagedPublisher interface {
+	publishStagedObjectIfMatch(ctx context.Context, stagingKey, finalKey string, size int64, matchETag string) (bool, error)
+}
+
+// stagedObjectETag is optionally implemented by readers returned from
+// openStagedObject to expose the ETag of the exact object stream read.
+type stagedObjectETag interface {
+	ETag() string
+}
+
+// nativeBlobSHA256Verifier is optionally implemented by storage providers
+// (e.g. Google Drive) that compute full-object SHA-256 on finalized blobs.
+type nativeBlobSHA256Verifier interface {
+	verifyNativeBlobSHA256(ctx context.Context, workspace, sha256Hex string, size int64) (bool, error)
+}
+
 type blobUploadSession struct {
 	Version          int       `json:"version"`
 	Workspace        string    `json:"workspace"`
@@ -787,9 +815,20 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "blob upload size does not match", http.StatusConflict)
 			return
 		}
-		if err := verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size); err != nil {
-			http.Error(w, "blob integrity check failed", http.StatusBadGateway)
-			return
+		nativeVerified := false
+		if nv, ok := h.transfer.(nativeBlobSHA256Verifier); ok {
+			verifiedByProvider, nvErr := nv.verifyNativeBlobSHA256(r.Context(), workspace, session.SHA256, session.Size)
+			if nvErr != nil {
+				http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+				return
+			}
+			nativeVerified = verifiedByProvider
+		}
+		if !nativeVerified {
+			if err := verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size); err != nil {
+				http.Error(w, "blob integrity check failed", http.StatusBadGateway)
+				return
+			}
 		}
 		created, verified = true, true
 	} else if session.Direct {
@@ -799,8 +838,11 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 		}
 		stagingVerified := false
 		stagingAvailable := true
+		var verifiedETag string
 		if err := h.presign.finishDirect(r.Context(), *session, request.Parts); err != nil {
-			if verifyErr := h.verifyStagedObject(r.Context(), session.StagingKey, session.SHA256, session.Size); verifyErr != nil {
+			var verifyErr error
+			verifiedETag, verifyErr = h.verifyStagedObject(r.Context(), session.StagingKey, session.SHA256, session.Size)
+			if verifyErr != nil {
 				if size, statErr := h.transfer.statBlob(r.Context(), workspace, session.SHA256); statErr != nil || size != session.Size || verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size) != nil {
 					blobTransferError(w, err)
 					return
@@ -812,7 +854,9 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 		}
 		if stagingAvailable {
 			if !stagingVerified {
-				if err := h.verifyStagedObject(r.Context(), session.StagingKey, session.SHA256, session.Size); err != nil {
+				var verifyErr error
+				verifiedETag, verifyErr = h.verifyStagedObject(r.Context(), session.StagingKey, session.SHA256, session.Size)
+				if verifyErr != nil {
 					if size, statErr := h.transfer.statBlob(r.Context(), workspace, session.SHA256); statErr != nil || size != session.Size || verifyBlob(h.store, r.Context(), workspace, session.SHA256, session.Size) != nil {
 						http.Error(w, "blob integrity check failed", http.StatusBadGateway)
 						return
@@ -821,7 +865,15 @@ func (h *blobHTTPHandler) completeUpload(w http.ResponseWriter, r *http.Request,
 				}
 			}
 			if stagingAvailable {
-				created, err = h.transfer.publishStagedObject(r.Context(), session.StagingKey, blobLogicalKey(workspace, session.SHA256), session.Size)
+				if verifiedETag != "" {
+					if pub, ok := h.transfer.(conditionalStagedPublisher); ok {
+						created, err = pub.publishStagedObjectIfMatch(r.Context(), session.StagingKey, blobLogicalKey(workspace, session.SHA256), session.Size, verifiedETag)
+					} else {
+						created, err = h.transfer.publishStagedObject(r.Context(), session.StagingKey, blobLogicalKey(workspace, session.SHA256), session.Size)
+					}
+				} else {
+					created, err = h.transfer.publishStagedObject(r.Context(), session.StagingKey, blobLogicalKey(workspace, session.SHA256), session.Size)
+				}
 				if err != nil {
 					blobStoreError(w, err)
 					return
@@ -912,21 +964,34 @@ func (h *blobHTTPHandler) deleteFinalBlob(ctx context.Context, workspace, hash s
 	return h.transfer.deleteStagedObject(ctx, blobLogicalKey(workspace, hash))
 }
 
-func (h *blobHTTPHandler) verifyStagedObject(ctx context.Context, key, hash string, size int64) error {
+func (h *blobHTTPHandler) verifyStagedObject(ctx context.Context, key, hash string, size int64) (string, error) {
+	if nv, ok := h.transfer.(nativeSHA256Verifier); ok {
+		verified, etag, err := nv.verifyNativeSHA256(ctx, key, hash, size)
+		if err != nil {
+			return "", err
+		}
+		if verified {
+			return etag, nil
+		}
+	}
 	r, err := h.transfer.openStagedObject(ctx, key)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer r.Close()
 	digest := sha256.New()
 	n, err := io.Copy(digest, io.LimitReader(&contextReader{ctx: ctx, r: r}, size+1))
 	if err != nil {
-		return err
+		return "", err
 	}
 	if n != size || hex.EncodeToString(digest.Sum(nil)) != hash {
-		return errors.New("blob staging integrity check failed")
+		return "", errors.New("blob staging integrity check failed")
 	}
-	return nil
+	var etag string
+	if tagged, ok := r.(stagedObjectETag); ok {
+		etag = tagged.ETag()
+	}
+	return etag, nil
 }
 
 func (h *blobHTTPHandler) writeBlobCommit(ctx context.Context, workspace, hash string) error {
@@ -1328,6 +1393,9 @@ func (h *blobHTTPHandler) reapExpiredUploads(ctx context.Context) {
 	if reaper, ok := h.transfer.(blobMultipartReaper); ok {
 		_ = reaper.abortStaleMultipart(ctx, "blobs/staging/", time.Now().Add(-h.transferConfig.UploadTTL-blobUploadReapGrace))
 	}
+	// List staging objects BEFORE sessions so any upload created concurrently
+	// between the two listings cannot appear as an orphan in stagingKeys.
+	stagingKeys, stagingErr := h.transfer.listStagedObjects(ctx, "blobs/staging/")
 	keys, err := h.transfer.listStagedObjects(ctx, "blobs/uploads/")
 	if err != nil {
 		return
@@ -1377,6 +1445,15 @@ func (h *blobHTTPHandler) reapExpiredUploads(ctx context.Context) {
 		rest := strings.TrimPrefix(key, "blobs/uploads/")
 		if i := strings.Index(rest, "/parts/"); i > 0 && !sessions[rest[:i]] {
 			_ = h.transfer.deleteStagedObject(ctx, key)
+		}
+	}
+	if stagingErr == nil {
+		for _, key := range stagingKeys {
+			rest := strings.TrimPrefix(key, "blobs/staging/")
+			parts := strings.Split(rest, "/")
+			if len(parts) == 2 && artifactHTTPID(parts[0]) && validBlobUploadID(parts[1]) && !sessions[rest] {
+				_ = h.transfer.deleteStagedObject(ctx, key)
+			}
 		}
 	}
 }

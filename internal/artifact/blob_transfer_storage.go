@@ -3,6 +3,9 @@ package artifact
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -73,6 +76,57 @@ func (s driveBlobStore) maxTransferSize() int64        { return maxDriveFileByte
 
 func (s driveBlobStore) deleteFinalBlob(ctx context.Context, workspace, hash string) error {
 	return s.objects.deleteBody(ctx, blobLogicalKey(workspace, hash), true)
+}
+
+func (s driveBlobStore) verifyNativeBlobSHA256(ctx context.Context, workspace, hash string, size int64) (bool, error) {
+	return s.objects.verifyNativeBodySHA256(ctx, blobLogicalKey(workspace, hash), true, hash, size)
+}
+
+func (s s3BlobStore) verifyNativeSHA256(ctx context.Context, stagedKey, sha256Hex string, size int64) (bool, string, error) {
+	return s.s3RevisionObjects.verifyNativeSHA256(ctx, stagedKey, sha256Hex, size)
+}
+
+func sha256HexToBase64(sha256Hex string) (string, error) {
+	raw, err := hex.DecodeString(sha256Hex)
+	if err != nil || len(raw) != 32 {
+		return "", errors.New("invalid sha256 hex digest")
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// verifyNativeSHA256 checks whether S3 recorded an authoritative full-object
+// SHA-256 checksum matching sha256Hex and size. Composite multipart checksums
+// (containing "-", ChecksumMode=="COMPOSITE", or multipart ETag without
+// FULL_OBJECT mode) and providers that omit ChecksumSHA256 return
+// (false, "", nil) so callers fall back to streaming readback.
+func (s *s3RevisionObjects) verifyNativeSHA256(ctx context.Context, stagedKey, sha256Hex string, size int64) (bool, string, error) {
+	expectedB64, err := sha256HexToBase64(sha256Hex)
+	if err != nil {
+		return false, "", err
+	}
+	name, err := stagedObjectName(s.prefix, stagedKey)
+	if err != nil {
+		return false, "", err
+	}
+	info, err := s.client.StatObject(ctx, s.bucket, name, minio.StatObjectOptions{Checksum: true})
+	if err != nil {
+		if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
+			return false, "", errBlobNotFound
+		}
+		return false, "", err
+	}
+	if info.Size != size {
+		return false, "", errors.New("blob staging size mismatch")
+	}
+	got := strings.TrimSpace(info.ChecksumSHA256)
+	mode := strings.TrimSpace(info.ChecksumMode)
+	if got == "" || strings.Contains(got, "-") || (mode != "" && !strings.EqualFold(mode, "FULL_OBJECT")) || (strings.Contains(info.ETag, "-") && !strings.EqualFold(mode, "FULL_OBJECT")) {
+		return false, "", nil
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(expectedB64)) != 1 {
+		return false, "", errors.New("blob staging native sha256 mismatch")
+	}
+	return true, info.ETag, nil
 }
 
 func (s *gcsRevisionObjects) putStagedObject(ctx context.Context, key string, body io.ReadSeeker, size int64) error {
@@ -293,6 +347,13 @@ func (s *s3RevisionObjects) putStagedObjectIfAbsent(ctx context.Context, key str
 	return err == nil, err
 }
 
+type s3ETagReadCloser struct {
+	io.ReadCloser
+	etag string
+}
+
+func (r *s3ETagReadCloser) ETag() string { return r.etag }
+
 func (s *s3RevisionObjects) openStagedObject(ctx context.Context, key string) (io.ReadCloser, error) {
 	name, err := stagedObjectName(s.prefix, key)
 	if err != nil {
@@ -302,14 +363,15 @@ func (s *s3RevisionObjects) openStagedObject(ctx context.Context, key string) (i
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.Stat(); err != nil {
+	info, err := r.Stat()
+	if err != nil {
 		_ = r.Close()
 		if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
 			return nil, errBlobNotFound
 		}
 		return nil, err
 	}
-	return r, nil
+	return &s3ETagReadCloser{ReadCloser: r, etag: info.ETag}, nil
 }
 
 func (s *s3RevisionObjects) deleteStagedObject(ctx context.Context, key string) error {
@@ -392,6 +454,10 @@ func (s *s3RevisionObjects) putFinalObject(ctx context.Context, key string, body
 }
 
 func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey, finalKey string, size int64) (bool, error) {
+	return s.publishStagedObjectIfMatch(ctx, stagingKey, finalKey, size, "")
+}
+
+func (s *s3RevisionObjects) publishStagedObjectIfMatch(ctx context.Context, stagingKey, finalKey string, size int64, matchETag string) (bool, error) {
 	source, err := stagedObjectName(s.prefix, stagingKey)
 	if err != nil {
 		return false, err
@@ -405,15 +471,22 @@ func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey,
 	} else if minio.ToErrorResponse(err).StatusCode != http.StatusNotFound {
 		return false, err
 	}
-	info, err := s.client.StatObject(ctx, s.bucket, source, minio.StatObjectOptions{})
-	if err != nil {
-		return false, err
-	}
-	if info.Size != size {
-		return false, errors.New("blob staging size mismatch")
+	if matchETag == "" {
+		info, err := s.client.StatObject(ctx, s.bucket, source, minio.StatObjectOptions{})
+		if err != nil {
+			return false, err
+		}
+		if info.Size != size {
+			return false, errors.New("blob staging size mismatch")
+		}
+		matchETag = info.ETag
 	}
 	if size <= 5_000_000_000 {
-		_, err = s.client.CopyObject(ctx, minio.CopyDestOptions{Bucket: s.bucket, Object: destination, ContentType: "application/octet-stream"}, minio.CopySrcOptions{Bucket: s.bucket, Object: source})
+		srcOpts := minio.CopySrcOptions{Bucket: s.bucket, Object: source}
+		if matchETag != "" {
+			srcOpts.MatchETag = matchETag
+		}
+		_, err = s.client.CopyObject(ctx, minio.CopyDestOptions{Bucket: s.bucket, Object: destination, ContentType: "application/octet-stream"}, srcOpts)
 		if err != nil {
 			return false, err
 		}
@@ -432,6 +505,10 @@ func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey,
 	if err != nil {
 		return false, err
 	}
+	var copyHeaders map[string]string
+	if matchETag != "" {
+		copyHeaders = map[string]string{"x-amz-copy-source-if-match": matchETag}
+	}
 	const copyPartSize int64 = 5_000_000_000
 	parts := make([]minio.CompletePart, 0, (size+copyPartSize-1)/copyPartSize)
 	for offset, number := int64(0), 1; offset < size; offset, number = offset+copyPartSize, number+1 {
@@ -439,7 +516,7 @@ func (s *s3RevisionObjects) publishStagedObject(ctx context.Context, stagingKey,
 		if remaining := size - offset; remaining < length {
 			length = remaining
 		}
-		part, err := core.CopyObjectPart(ctx, s.bucket, source, s.bucket, destination, uploadID, number, offset, length, nil)
+		part, err := core.CopyObjectPart(ctx, s.bucket, source, s.bucket, destination, uploadID, number, offset, length, copyHeaders)
 		if err != nil {
 			_ = core.AbortMultipartUpload(ctx, s.bucket, destination, uploadID)
 			return false, err
@@ -882,6 +959,27 @@ func (p *s3BlobPresigner) beginDirect(ctx context.Context, session blobUploadSes
 	if err != nil {
 		return "", nil, err
 	}
+	// Single-part uploads within S3's 5 GB single-PUT ceiling use a presigned
+	// PutObject with x-amz-checksum-sha256 so S3 verifies full-object SHA-256
+	// server-side without Create/CompleteMultipartUpload or readback GetObject.
+	if session.Parts == 1 && session.Size <= blobDirectSingleUploadMax {
+		checksumB64, err := sha256HexToBase64(session.SHA256)
+		if err != nil {
+			return "", nil, err
+		}
+		signedHeaders := make(http.Header, 2)
+		signedHeaders.Set("Content-Type", "application/octet-stream")
+		signedHeaders.Set("x-amz-checksum-sha256", checksumB64)
+		value, err := p.signer.PresignHeader(ctx, http.MethodPut, p.store.bucket, name, ttl, nil, signedHeaders)
+		if err != nil {
+			return "", nil, err
+		}
+		headers := map[string]string{
+			"Content-Type":          "application/octet-stream",
+			"x-amz-checksum-sha256": checksumB64,
+		}
+		return "", []blobUploadPart{{Number: 1, URL: value.String(), Headers: headers}}, nil
+	}
 	core := minio.Core{Client: p.store.client}
 	uploadID, err := core.NewMultipartUpload(ctx, p.store.bucket, name, minio.PutObjectOptions{ContentType: "application/octet-stream"})
 	if err != nil {
@@ -908,6 +1006,9 @@ func (p *s3BlobPresigner) presignPart(ctx context.Context, name, uploadID string
 }
 
 func (p *s3BlobPresigner) finishDirect(ctx context.Context, session blobUploadSession, parts []blobCompletedPart) error {
+	if session.ProviderUploadID == "" && session.Parts == 1 {
+		return nil
+	}
 	if session.ProviderUploadID == "" {
 		return errors.New("blob upload has no provider upload ID")
 	}
