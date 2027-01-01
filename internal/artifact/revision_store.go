@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,7 @@ type revisionStore struct {
 	cursorKey        []byte
 	recordCache      *memLRU
 	bodyCache        *memLRU
+	diskCache        *blobCache
 	recordFlight     singleflightGroup[revision.RevisionRecord]
 	bodyFlight       singleflightGroup[[]byte]
 }
@@ -820,6 +822,20 @@ func (s *revisionStore) OpenRevision(ctx context.Context, workspace, product, do
 	if cached, ok := s.bodyCache.Get(bodyCacheKey); ok {
 		return record, io.NopCloser(bytes.NewReader(cached)), int64(len(cached)), nil
 	}
+	if s.diskCache != nil {
+		if lease := s.diskCache.tryAcquire("rev/" + bodyCacheKey); lease != nil {
+			info, statErr := lease.file.Stat()
+			if statErr == nil && info.Size() >= 0 {
+				return record, &diskCacheReadCloser{lease: lease}, info.Size(), nil
+			}
+			_ = lease.Close()
+		}
+		body, size, err := s.openRevisionBodyDiskCached(ctx, record, bodyCacheKey)
+		if err != nil {
+			return revision.RevisionRecord{}, nil, 0, err
+		}
+		return record, body, size, nil
+	}
 	if s.bodyCache != nil {
 		var (
 			largeMu    sync.Mutex
@@ -886,6 +902,34 @@ func (s *revisionStore) OpenRevision(ctx context.Context, workspace, product, do
 		return revision.RevisionRecord{}, nil, 0, err
 	}
 	return record, body, size, nil
+}
+
+func (s *revisionStore) openRevisionBodyDiskCached(ctx context.Context, record revision.RevisionRecord, bodyCacheKey string) (io.ReadCloser, int64, error) {
+	lease, err := s.diskCache.acquire(ctx, "rev/"+bodyCacheKey, func(loadCtx context.Context, dir string) (*os.File, int64, error) {
+		return s.openRevisionBodyIn(loadCtx, record, dir)
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	info, statErr := lease.file.Stat()
+	if statErr != nil {
+		_ = lease.Close()
+		return nil, 0, statErr
+	}
+	size := info.Size()
+	if s.bodyCache != nil && size > 0 && size <= s.bodyCache.maxEntry {
+		b, readErr := io.ReadAll(io.LimitReader(lease.file, size))
+		if readErr == nil && int64(len(b)) == size {
+			s.bodyCache.Put(bodyCacheKey, b)
+			_ = lease.Close()
+			return io.NopCloser(bytes.NewReader(b)), size, nil
+		}
+		if _, seekErr := lease.file.Seek(0, io.SeekStart); seekErr != nil {
+			_ = lease.Close()
+			return nil, 0, seekErr
+		}
+	}
+	return &diskCacheReadCloser{lease: lease}, size, nil
 }
 
 func (s *revisionStore) metadata(ctx context.Context, workspace, product, document, revisionID string) (revision.RevisionRecord, error) {

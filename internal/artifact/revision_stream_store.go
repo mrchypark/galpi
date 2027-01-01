@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/mrchypark/galpi/internal/revision"
 )
@@ -96,28 +97,46 @@ func (s *revisionStore) sameRevisionBody(ctx context.Context, record revision.Re
 }
 
 func (s *revisionStore) openRevisionBody(ctx context.Context, record revision.RevisionRecord) (io.ReadCloser, int64, error) {
-	key, err := revisionBodyObjectKey(record)
+	body, err := s.stageRevisionObjectIn(ctx, record, "")
 	if err != nil {
 		return nil, 0, err
 	}
+	return body, body.size, nil
+}
+
+// openRevisionBodyIn stages and SHA-256 verifies the revision body directly
+// into dir so disk caching avoids double-spooling across /tmp and cache dir.
+func (s *revisionStore) openRevisionBodyIn(ctx context.Context, record revision.RevisionRecord, dir string) (*os.File, int64, error) {
+	body, err := s.stageRevisionObjectIn(ctx, record, dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	return body.file, body.size, nil
+}
+
+func (s *revisionStore) stageRevisionObjectIn(ctx context.Context, record revision.RevisionRecord, dir string) (*stagedRevisionBody, error) {
+	key, err := revisionBodyObjectKey(record)
+	if err != nil {
+		return nil, err
+	}
 	r, err := s.objects.OpenReader(ctx, key)
 	if err != nil {
-		return nil, 0, fmt.Errorf("read revision object: %w", err)
+		return nil, fmt.Errorf("read revision object: %w", err)
 	}
-	body, stageErr := stageRevisionBody(ctx, r, revisionReadBodyLimit)
+	body, stageErr := stageRevisionBodyIn(ctx, r, revisionReadBodyLimit, dir)
 	closeErr := r.Close()
 	if stageErr != nil {
-		return nil, 0, stageErr
+		return nil, stageErr
 	}
 	if closeErr != nil {
 		_ = body.Close()
-		return nil, 0, closeErr
+		return nil, closeErr
 	}
 	if body.hash != record.BodyHash {
 		_ = body.Close()
-		return nil, 0, errors.New("invalid revision object digest")
+		return nil, errors.New("invalid revision object digest")
 	}
-	return body, body.size, nil
+	return body, nil
 }
 
 // A different node may win the same operation while this node uploads.
