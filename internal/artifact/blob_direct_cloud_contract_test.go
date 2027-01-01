@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,8 +204,10 @@ func assertSignedURLShape(t *testing.T, provider string, parsed *url.URL, header
 	query := parsed.Query()
 	switch provider {
 	case "S3":
-		if query.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || len(query.Get("X-Amz-Signature")) != 64 || query.Get("partNumber") == "" || query.Get("uploadId") == "" {
-			t.Fatalf("invalid S3 presigned part URL: %s", parsed.Redacted())
+		multipart := query.Get("partNumber") != "" && query.Get("uploadId") != ""
+		singlePut := headers["x-amz-checksum-sha256"] != "" && strings.Contains(query.Get("X-Amz-SignedHeaders"), "x-amz-checksum-sha256")
+		if query.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || len(query.Get("X-Amz-Signature")) != 64 || (!multipart && !singlePut) {
+			t.Fatalf("invalid S3 presigned URL: %s headers=%v", parsed.Redacted(), headers)
 		}
 	case "GCS":
 		if query.Get("X-Goog-Algorithm") != "GOOG4-RSA-SHA256" || query.Get("X-Goog-Signature") == "" || query.Get("ifGenerationMatch") != "0" || headers["Content-Type"] != "application/octet-stream" {
