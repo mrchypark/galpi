@@ -336,12 +336,23 @@ func blobCapabilityUsedKey(token string) string {
 	return blobCapabilityKey(token) + "/used"
 }
 
-func chooseBlobPartSize(size, requested, maxPart, minPart int64, maxParts int) (int64, int, error) {
+func chooseBlobPartSizeForMode(size, requested, maxPart, minPart int64, maxParts int, direct bool) (int64, int, error) {
 	if size < 1 {
 		return 0, 0, errors.New("blob size must be positive")
 	}
 	if requested <= 0 {
-		requested = defaultBlobPartSize
+		switch {
+		case direct && size >= 2<<30:
+			requested = 256 << 20
+		case direct && size >= 512<<20:
+			requested = 128 << 20
+		case size >= 512<<20:
+			requested = 64 << 20
+		case size >= 128<<20:
+			requested = 32 << 20
+		default:
+			requested = defaultBlobPartSize
+		}
 	}
 	if requested < minPart {
 		requested = minPart
@@ -362,6 +373,10 @@ func chooseBlobPartSize(size, requested, maxPart, minPart int64, maxParts int) (
 			requested = maxPart
 		}
 	}
+}
+
+func chooseBlobPartSize(size, requested, maxPart, minPart int64, maxParts int) (int64, int, error) {
+	return chooseBlobPartSizeForMode(size, requested, maxPart, minPart, maxParts, false)
 }
 
 func driveCapabilityChunkSize(size int64) int64 {
@@ -462,7 +477,11 @@ func (h *blobHTTPHandler) initUpload(w http.ResponseWriter, r *http.Request, wor
 			minPart = 5 << 20
 		}
 	}
-	partSize, count, err := chooseBlobPartSize(request.Size, request.PartSize, maxPart, minPart, maxParts)
+	requestedPartSize := request.PartSize
+	if requestedPartSize <= 0 && h.transferConfig.PartSize > 0 {
+		requestedPartSize = h.transferConfig.PartSize
+	}
+	partSize, count, err := chooseBlobPartSizeForMode(request.Size, requestedPartSize, maxPart, minPart, maxParts, direct)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
 		return
@@ -654,7 +673,7 @@ func (h *blobHTTPHandler) uploadPart(w http.ResponseWriter, r *http.Request, wor
 		http.Error(w, "invalid part number", http.StatusBadRequest)
 		return
 	}
-	session, err := h.loadUploadSession(r.Context(), workspace, id, false)
+	session, err := h.loadUploadSessionCached(r.Context(), workspace, id)
 	if err != nil {
 		blobTransferError(w, err)
 		return
@@ -919,7 +938,14 @@ func (h *blobHTTPHandler) writeBlobCommit(ctx context.Context, workspace, hash s
 	if err != nil {
 		return err
 	}
-	return h.transfer.putStagedObject(ctx, blobCommitKey(workspace, hash), bytes.NewReader(raw), int64(len(raw)))
+	if err := h.transfer.putStagedObject(ctx, blobCommitKey(workspace, hash), bytes.NewReader(raw), int64(len(raw))); err != nil {
+		return err
+	}
+	if h.memCache != nil {
+		h.memCache.Put("blob-commit:"+workspace+"/"+hash, raw)
+		h.memCache.Put("blob-size:"+workspace+"/"+hash, []byte(strconv.FormatInt(size, 10)))
+	}
+	return nil
 }
 
 func (h *blobHTTPHandler) ensureBlobCommit(ctx context.Context, workspace, hash string, size int64, version string) error {
@@ -934,6 +960,15 @@ func (h *blobHTTPHandler) ensureBlobCommit(ctx context.Context, workspace, hash 
 }
 
 func (h *blobHTTPHandler) loadBlobCommit(ctx context.Context, workspace, hash string) (*blobCommit, error) {
+	cacheKey := "blob-commit:" + workspace + "/" + hash
+	if h.memCache != nil {
+		if cached, ok := h.memCache.Get(cacheKey); ok {
+			var commit blobCommit
+			if json.Unmarshal(cached, &commit) == nil && commit.Version == 1 && commit.SHA256 == hash && commit.Size >= 1 {
+				return &commit, nil
+			}
+		}
+	}
 	r, err := h.transfer.openStagedObject(ctx, blobCommitKey(workspace, hash))
 	if err != nil {
 		return nil, err
@@ -946,6 +981,9 @@ func (h *blobHTTPHandler) loadBlobCommit(ctx context.Context, workspace, hash st
 	var commit blobCommit
 	if err := json.Unmarshal(raw, &commit); err != nil || commit.Version != 1 || commit.SHA256 != hash || commit.Size < 1 {
 		return nil, errors.New("blob commit metadata is invalid")
+	}
+	if h.memCache != nil {
+		h.memCache.Put(cacheKey, raw)
 	}
 	return &commit, nil
 }
@@ -1146,6 +1184,31 @@ func (r *blobPartSequenceReader) Seek(offset int64, whence int) (int64, error) {
 	}
 	r.offset = target
 	return target, nil
+}
+
+func (h *blobHTTPHandler) loadUploadSessionCached(ctx context.Context, workspace, id string) (*blobUploadSession, error) {
+	cacheKey := "upload-session:" + workspace + "/" + id
+	if h.memCache != nil {
+		if cached, ok := h.memCache.Get(cacheKey); ok {
+			var session blobUploadSession
+			if json.Unmarshal(cached, &session) == nil && session.Version == blobUploadVersion && session.Workspace == workspace {
+				if time.Now().UTC().After(session.ExpiresAt) {
+					return nil, errBlobUploadExpired
+				}
+				return &session, nil
+			}
+		}
+	}
+	session, err := h.loadUploadSession(ctx, workspace, id, false)
+	if err != nil {
+		return nil, err
+	}
+	if h.memCache != nil {
+		if raw, marshalErr := json.Marshal(session); marshalErr == nil {
+			h.memCache.Put(cacheKey, raw)
+		}
+	}
+	return session, nil
 }
 
 func (h *blobHTTPHandler) loadUploadSession(ctx context.Context, workspace, id string, allowExpired bool) (*blobUploadSession, error) {
@@ -1355,7 +1418,7 @@ func (h *blobHTTPHandler) downloadURL(w http.ResponseWriter, r *http.Request, wo
 		http.Error(w, "direct download is not configured", http.StatusNotImplemented)
 		return
 	}
-	size, err := h.transfer.statBlob(r.Context(), workspace, hash)
+	size, err := h.statBlobCached(r.Context(), workspace, hash)
 	if err != nil {
 		blobStoreError(w, err)
 		return

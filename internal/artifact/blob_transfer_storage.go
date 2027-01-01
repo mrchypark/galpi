@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -496,24 +497,30 @@ func (s *s3RevisionObjects) openBlobRangeVersioned(ctx context.Context, workspac
 			return nil, err
 		}
 	}
+	if length > 0 {
+		if err := opts.SetRange(offset, offset+length-1); err != nil {
+			return nil, err
+		}
+	}
 	r, err := s.client.GetObject(ctx, s.bucket, name, opts)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.Stat(); err != nil {
+	// Peek 1 byte to trigger the ranged GET synchronously (catching 404/412
+	// before HTTP response headers are written) without an extra HeadObject.
+	var first [1]byte
+	n, readErr := r.Read(first[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		_ = r.Close()
-		if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
+		if minio.ToErrorResponse(readErr).StatusCode == http.StatusNotFound || minio.ToErrorResponse(readErr).Code == "NoSuchKey" {
 			return nil, errBlobNotFound
 		}
-		return nil, err
+		return nil, readErr
 	}
-	if offset > 0 {
-		if _, err := r.Seek(offset, io.SeekStart); err != nil {
-			_ = r.Close()
-			return nil, err
-		}
+	if n == 0 {
+		return &limitedReadCloser{Reader: io.LimitReader(r, length), closer: r}, nil
 	}
-	return &limitedReadCloser{Reader: io.LimitReader(r, length), closer: r}, nil
+	return &limitedReadCloser{Reader: io.LimitReader(io.MultiReader(bytes.NewReader(first[:n]), r), length), closer: r}, nil
 }
 
 type limitedReadCloser struct {

@@ -121,6 +121,29 @@ func (h *blobHTTPHandler) diskCache() *blobCache {
 	return h.cache
 }
 
+// statBlobCached checks the immutable in-memory size cache before issuing a
+// backend HeadObject/Stat call.
+func (h *blobHTTPHandler) statBlobCached(ctx context.Context, workspace, hash string) (int64, error) {
+	if h.memCache != nil {
+		if cached, ok := h.memCache.Get(workspace + "/" + hash); ok {
+			return int64(len(cached)), nil
+		}
+		if raw, ok := h.memCache.Get("blob-size:" + workspace + "/" + hash); ok {
+			if sz, err := strconv.ParseInt(string(raw), 10, 64); err == nil && sz > 0 {
+				return sz, nil
+			}
+		}
+	}
+	size, err := h.transfer.statBlob(ctx, workspace, hash)
+	if err != nil {
+		return 0, err
+	}
+	if h.memCache != nil && size > 0 {
+		h.memCache.Put("blob-size:"+workspace+"/"+hash, []byte(strconv.FormatInt(size, 10)))
+	}
+	return size, nil
+}
+
 // statBlob verifies that an immutable blob exists in the workspace blob store
 // and returns its byte size.
 func (h *blobHTTPHandler) statBlob(ctx context.Context, workspace, hash string) (int64, error) {
@@ -323,7 +346,7 @@ func (h *blobHTTPHandler) download(w http.ResponseWriter, r *http.Request, works
 	}
 	var knownSize int64 = -1
 	if h.transfer != nil {
-		size, err := h.transfer.statBlob(r.Context(), workspace, hash)
+		size, err := h.statBlobCached(r.Context(), workspace, hash)
 		if err != nil {
 			blobStoreErrorCtx(w, r.Context(), err)
 			return
@@ -694,14 +717,21 @@ func (s s3BlobStore) open(ctx context.Context, workspace, hash string) (io.ReadC
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.Stat(); err != nil {
+	// Peek 1 byte to trigger the GET synchronously and translate NoSuchKey
+	// without issuing an extra HeadObject via r.Stat().
+	var first [1]byte
+	n, readErr := r.Read(first[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		_ = r.Close()
-		if minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		if minio.ToErrorResponse(readErr).Code == "NoSuchKey" || minio.ToErrorResponse(readErr).StatusCode == http.StatusNotFound {
 			return nil, errBlobNotFound
 		}
-		return nil, err
+		return nil, readErr
 	}
-	return r, nil
+	if n == 0 {
+		return r, nil
+	}
+	return &limitedReadCloser{Reader: io.MultiReader(bytes.NewReader(first[:n]), r), closer: r}, nil
 }
 func (s s3BlobStore) verify(ctx context.Context, workspace, hash string, size int64) error {
 	return verifyBlob(s, ctx, workspace, hash, size)
