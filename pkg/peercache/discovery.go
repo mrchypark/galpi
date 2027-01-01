@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,17 +78,48 @@ func (p *DNSProvider) Peers(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// UpdaterConfig configures periodic peer discovery for a HashRing.
+type UpdaterConfig struct {
+	Ring      *HashRing
+	SelfAddr  string
+	Providers []Provider
+	Interval  time.Duration
+	OnError   func(error)
+	// OnChange is optionally invoked whenever ring membership changes after a
+	// discovery pass, with sorted added and removed peer URLs. SelfAddr is
+	// pre-seeded before discovery starts, so OnChange reports remote peer
+	// changes. Note: the initial discovery pass runs synchronously before
+	// StartUpdaterWithConfig returns; subsequent passes run on a background
+	// goroutine.
+	OnChange func(added, removed []string)
+}
+
 // StartUpdater seeds ring with selfAddr (if non-empty), performs an immediate
 // discovery pass, and then refreshes the ring periodically until ctx is
 // canceled. Optional onError is invoked when a provider returns an error.
 func StartUpdater(ctx context.Context, ring *HashRing, selfAddr string, providers []Provider, interval time.Duration, onError func(error)) {
-	if ring == nil {
+	StartUpdaterWithConfig(ctx, UpdaterConfig{
+		Ring:      ring,
+		SelfAddr:  selfAddr,
+		Providers: providers,
+		Interval:  interval,
+		OnError:   onError,
+	})
+}
+
+// StartUpdaterWithConfig seeds cfg.Ring with cfg.SelfAddr (if non-empty),
+// performs an immediate discovery pass, and then refreshes the ring
+// periodically until ctx is canceled.
+func StartUpdaterWithConfig(ctx context.Context, cfg UpdaterConfig) {
+	if cfg.Ring == nil {
 		return
 	}
+	interval := cfg.Interval
 	if interval <= 0 {
 		interval = defaultDiscoveryInterval
 	}
-	self := normalizePeerAddr(selfAddr)
+	self := normalizePeerAddr(cfg.SelfAddr)
+	providers := slices.Clone(cfg.Providers)
 	perProvider := make([][]string, len(providers))
 	refresh := func() {
 		anySuccess := false
@@ -97,8 +129,8 @@ func StartUpdater(ctx context.Context, ring *HashRing, selfAddr string, provider
 			}
 			peers, err := provider.Peers(ctx)
 			if err != nil {
-				if onError != nil {
-					onError(err)
+				if cfg.OnError != nil {
+					cfg.OnError(err)
 				}
 				continue
 			}
@@ -113,12 +145,15 @@ func StartUpdater(ctx context.Context, ring *HashRing, selfAddr string, provider
 			for _, list := range perProvider {
 				addrs = append(addrs, list...)
 			}
-			ring.SetNodes(addrs)
+			added, removed := cfg.Ring.SetNodes(addrs)
+			if cfg.OnChange != nil && (len(added) > 0 || len(removed) > 0) {
+				cfg.OnChange(added, removed)
+			}
 		}
 	}
 
 	if self != "" {
-		ring.AddNodes(self)
+		cfg.Ring.AddNodes(self)
 	}
 	refresh()
 

@@ -35,7 +35,9 @@ jobs:
         env:
           GOTOOLCHAIN: local
           GOFLAGS: -mod=readonly
-        run: go test -tags s3,gcs,azure ./...
+        run: |
+          go test -tags s3,gcs,azure ./...
+          (cd pkg/peercache && go test -race ./...)
 
   floci-contract:
     name: Floci contract (S3, GCS, Azure)
