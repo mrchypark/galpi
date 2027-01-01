@@ -13,8 +13,6 @@ require (
 	google.golang.org/api v0.319.0
 )
 
-replace github.com/mrchypark/galpi/pkg/peercache => ./pkg/peercache
-
 require (
 	cel.dev/expr v0.27.0 // indirect
 	cloud.google.com/go v0.123.0 // indirect
