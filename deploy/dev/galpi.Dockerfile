@@ -5,7 +5,6 @@ ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local \
     GOFLAGS=-mod=readonly
 COPY go.mod go.sum ./
-COPY pkg/peercache/go.mod ./pkg/peercache/
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG TARGETOS
