@@ -1,6 +1,6 @@
 {
   "ApplicationProtocol": "rhiza-managed-request-append-only/v1",
-  "InitImage": "<rhiza-operator-repository>@sha256:<rhiza-operator-image-digest>",
+  "InitImage": "ghcr.io/mrchypark/rhiza-operator@sha256:6337f37d00fa8b36769416214e2bc44890c302173d4f7432276551ba4b130d9c",
   "PeerPort": 9000,
   "EvidenceFormat": "rhiza-managed-request-append-only/v1",
   "ProfileSecretName": "galpi-runtime",
