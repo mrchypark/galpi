@@ -49,6 +49,17 @@ def check(name, rev, full=False):
             raise ValueError("body mismatch")
 
 
+def gateway(phase):
+    with urlopen(args.base_url.rstrip("/") + "/handoff/status", timeout=5) as resp:
+        status = json.load(resp)
+    if status["Phase"] != phase or status["Uncertain"]:
+        raise SystemExit(f"expected healthy {phase} gateway, got {status}")
+    return status
+
+
+if args.seconds < 1:
+    parser.error("--seconds must be positive")
+before = gateway("blue")
 seed = write(prefix)
 check(prefix, seed, True)
 print("seed verified", prefix, flush=True)
@@ -75,6 +86,10 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=100) as pool:
     for mode in ("read", "write", "error"):
         times = [dt for op, dt, _, _ in results if op == mode]
         print(mode, len(times), "over_1s", sum(t > 1 for t in times), "max_s", max(times, default=0))
+    after = gateway("green")
+    if after["Queued"] <= before["Queued"] or after["Pending"]:
+        raise SystemExit(f"no completed queue drain observed: {after}")
+    print("queued", after["Queued"] - before["Queued"])
     writes = [(n, rev) for op, _, n, rev in results if op == "write"]
     for name, rev in [(prefix, seed)] + writes:
         check(name, rev, True)
