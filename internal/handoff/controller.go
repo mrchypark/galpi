@@ -192,7 +192,7 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 		if c.cutover == "" {
 			armed := m.Annotations[armedMarker]
 			if (present && source != c.source) ||
-				(!present && (armed == c.initialArmed || !handoffDigest.MatchString(armed))) {
+				(!present && (!c.observedBlue || armed == c.initialArmed || !handoffDigest.MatchString(armed))) {
 				return errors.New("unverified handoff source")
 			}
 		} else if digest != c.cutover || (present && source != c.source && source != target) {

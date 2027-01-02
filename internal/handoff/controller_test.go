@@ -112,3 +112,19 @@ func TestControllerFirstGreenObservationAfterArming(t *testing.T) {
 		t.Fatal("accepted changed digest")
 	}
 }
+
+func TestControllerCannotInferFreshArmingWithoutBlueBaseline(t *testing.T) {
+	op := strings.Repeat("a", 64)
+	k := &kubeFixture{
+		selector: "green",
+		data: map[string]string{
+			"serviceUID": "svc", "sourceUID": "blue", "targetUID": "green",
+			"phase": "drain", "operation": op, "ack": op,
+		},
+		annotations: map[string]string{cutoverMarker: strings.Repeat("b", 64), armedMarker: strings.Repeat("c", 64)},
+	}
+	c := handoffController{api: k, gateway: newGateway(), ns: "ns", service: "galpi-sql", serviceUID: "svc", source: "blue"}
+	if err := c.sync(t.Context()); err == nil || len(c.gateway.hosts) != 0 {
+		t.Fatal("accepted unverified guard stamps without observing Blue")
+	}
+}
