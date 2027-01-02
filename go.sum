@@ -188,8 +188,8 @@ github.com/mrchypark/galpi/pkg/peercache v0.1.0 h1:RhriD/cxiafmZWBxHeKc/nXd3Wz/F
 github.com/mrchypark/galpi/pkg/peercache v0.1.0/go.mod h1:+E8deJ5uQaJCqjkrIlMwxNOMDhM7E9GltKYByCvc3IU=
 github.com/mrchypark/latticedb-go v0.19.0 h1:YjOm3Xc3gZW6yRl4eKayQTypDlKuAvwGxJZym+zVADg=
 github.com/mrchypark/latticedb-go v0.19.0/go.mod h1:m/w+Veg+JhzPDccZ0vkOzwZnihYzIZn56g2UFaNmPBI=
-github.com/mrchypark/rhiza v0.57.0 h1:iEAHd99RaKJ400/aC6XTnmNFnCZ1ChNlHGBbz6JJJ3E=
-github.com/mrchypark/rhiza v0.57.0/go.mod h1:aUTX4R7KddGvqF7Y0+tDOgU7Nutn0aTPh3kr+EvqGVY=
+github.com/mrchypark/rhiza v0.57.1 h1:CTsXfz9v0ixCckUFOdTgnSpEc3AS3zvK+gWqwzviMeY=
+github.com/mrchypark/rhiza v0.57.1/go.mod h1:aUTX4R7KddGvqF7Y0+tDOgU7Nutn0aTPh3kr+EvqGVY=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq1c1nUAm88MOHcQC9l5mIlSMApZMrHA=
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f h1:KUppIJq7/+SVif2QVs3tOP0zanoHgBEVAwHxUSIzRqU=

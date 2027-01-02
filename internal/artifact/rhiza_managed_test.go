@@ -1,13 +1,16 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mrchypark/rhiza"
 	"github.com/mrchypark/rhiza/pkg/managedruntime"
@@ -388,5 +391,132 @@ func TestPeerRecoveryUnavailableInManagedMode(t *testing.T) {
 	peerRecoveryHTTPHandler(index).ServeHTTP(response, request)
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "managed by the Rhiza operator") {
 		t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
+type liveGuardApp struct{ guardProbeStubApp }
+
+func (*liveGuardApp) Query(context.Context, rhiza.QueryRequest) (rhiza.QueryResponse, error) {
+	return rhiza.QueryResponse{}, errors.New("sealed source")
+}
+
+func (*liveGuardApp) AuthorizeGuardAdmin(auth string) error {
+	if auth != "Bearer test" {
+		return managedsql.ErrGuardProbeForbidden
+	}
+	return nil
+}
+
+func TestManagedLiveHandoff(t *testing.T) {
+	store := &rhizaStore{managed: true, db: managedRhizaRuntime{app: &liveGuardApp{}}}
+	handler := artifactRuntimeHandler(http.NotFoundHandler(), store, nil, nil)
+	control := `{"operation":"` + strings.Repeat("a", 64) + `","targetUID":"next"}`
+	send := func(method, path, body string, admin bool, expected int) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if admin {
+			req.Header.Set("Authorization", "Bearer test")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != expected {
+			t.Fatalf("%s %s: got %d, want %d", method, path, w.Code, expected)
+		}
+	}
+	for _, path := range []string{"/recovery/drain", "/recovery/drain-abort", "/recovery/handoff"} {
+		send("POST", path, control, false, 403)
+	}
+	send("POST", "/recovery/drain", control, true, 200)
+	for _, p := range []string{"/healthz", "/readyz"} {
+		send("GET", p, "", false, 204)
+	}
+	send("PUT", "/api/v1/blobs/workspaces/test", strings.Repeat("x", (4<<20)+1), false, 413)
+	send("POST", "/recovery/drain-abort", control, true, 204)
+	send("PUT", "/api/v1/blobs/workspaces/test", "", false, 404)
+}
+
+func TestManagedHandoffRetriesSealedReadAndForwardsRevision(t *testing.T) {
+	const target = "/api/v1/artifact/workspaces/test/collections/pages/artifacts/doc?operation=a%2Bb"
+	revision := strings.Repeat("r", revisionObjectLimit)
+	green := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != target || r.Host != "example.com" {
+			t.Errorf("unexpected route %s %s", r.Host, r.RequestURI)
+		}
+		if r.Method == http.MethodPut {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != revision {
+				t.Error("forwarded revision mismatch")
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer green.Close()
+	sealed := make(chan struct{})
+	store := &rhizaStore{managed: true, db: managedRhizaRuntime{app: &liveGuardApp{}}}
+	handler := artifactRuntimeHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := (&revisionStore{index: store}).Head(r.Context(), "test", "pages", "doc")
+		artifactHTTPResult(w, err)
+		close(sealed)
+	}), store, nil, nil)
+	control := func(path string, targets []string) {
+		t.Helper()
+		body := map[string]any{"operation": strings.Repeat("b", 64), "targetUID": "green"}
+		if targets != nil {
+			body["targets"] = targets
+		}
+		data, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(data))
+		req.Header.Set("Authorization", "Bearer test")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != 200 {
+			t.Fatalf("%s returned %d", path, w.Code)
+		}
+	}
+	control("/recovery/drain", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	read := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
+		read <- w.Code
+	}()
+	select {
+	case <-sealed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	control("/recovery/handoff", []string{strings.TrimPrefix(green.URL, "http://")})
+	select {
+	case code := <-read:
+		if code != 201 {
+			t.Fatalf("read returned %d", code)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodPut, target, strings.NewReader(revision)))
+	if w.Code != 201 {
+		t.Fatalf("write returned %d", w.Code)
+	}
+}
+
+func (a *liveGuardApp) Ready(context.Context) error { return a.err }
+
+func TestManagedReadinessUsesHostAdmissionWithoutQuorumQuery(t *testing.T) {
+	app := &liveGuardApp{}
+	store := &rhizaStore{managed: true, db: managedRhizaRuntime{app: app}}
+	ready := func() error { return artifactReady(t.Context(), store, &revisionStore{}, &artifactReleaseStore{}) }
+	if err := ready(); err != nil {
+		t.Fatalf("ready managed voter: %v", err)
+	}
+	if err := store.CheckQuorum(t.Context()); err == nil {
+		t.Fatal("explicit quorum check skipped")
+	}
+	app.err = errors.New("voter not admitted")
+	if err := ready(); !errors.Is(err, app.err) {
+		t.Fatalf("admission failure lost: %v", err)
 	}
 }

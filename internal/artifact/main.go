@@ -140,7 +140,6 @@ func runArtifactService(ctx context.Context, started time.Time, store *rhizaStor
 	if err != nil {
 		return err
 	}
-	handler = store.guardProbeHandler(handler)
 	// Managed Pods become voters asynchronously. Their readiness probe reports
 	// the real state; direct modes keep the fail-fast startup check.
 	if !store.managed {
@@ -259,7 +258,8 @@ func artifactRuntimeHandlerWithMetrics(next http.Handler, store *rhizaStore, ind
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.Handle("/", metrics.track(next))
-	return mux
+	// The handoff middleware must see readiness checks while Blue drains.
+	return store.guardProbeHandler(mux)
 }
 
 func artifactReady(ctx context.Context, store *rhizaStore, index *revisionStore, releases *artifactReleaseStore) error {
@@ -269,7 +269,10 @@ func artifactReady(ctx context.Context, store *rhizaStore, index *revisionStore,
 	if err := store.db.Ready(ctx); err != nil {
 		return fmt.Errorf("Rhiza is not ready: %w", err)
 	}
-	if !store.local {
+	// Managed Host.Ready checks voter admission and catch-up. Avoid issuing
+	// an extra linearizable SQL read from every kubelet probe. The operator
+	// checks quorum via GuardProbe and data requests keep their consistency.
+	if !store.local && !store.managed {
 		if err := store.CheckQuorum(ctx); err != nil {
 			return fmt.Errorf("Rhiza quorum unavailable: %w", err)
 		}

@@ -1,4 +1,4 @@
-// Adapted from Rhiza v0.57.0 cmd/rhiza-ha-init/handoff_kube.go.
+// Adapted from Rhiza operator/v0.1.12 cmd/rhiza-ha-init/handoff_kube.go.
 // MIT License
 //
 // # Copyright (c) 2026 cypark
@@ -38,6 +38,7 @@ const (
 	clusterLabel    = "rhiza.mrchypark.dev/cluster-uid"
 	generationLabel = "rhiza.mrchypark.dev/generation"
 	cutoverMarker   = "rhiza.mrchypark.dev/recovery-cutover"
+	armedMarker     = "rhiza.mrchypark.dev/embedded-guard-armed"
 	sourceMarker    = "rhiza.mrchypark.dev/recovery-source"
 )
 
@@ -61,7 +62,8 @@ type handoffController struct {
 	ns, service, serviceUID, source       string
 	recordUID, operation, target, cutover string
 
-	observedBlue, acknowledged bool
+	initialCutover, initialArmed string
+	observedBlue, acknowledged   bool
 }
 
 type handoffMeta struct {
@@ -160,6 +162,8 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 		if uid != c.source {
 			return errors.New("initial Service selector changed")
 		}
+		c.initialCutover = m.Annotations[cutoverMarker]
+		c.initialArmed = m.Annotations[armedMarker]
 	} else {
 		if ack == "" {
 			// A newly started process cannot attest that an earlier process
@@ -179,9 +183,20 @@ func (c *handoffController) sync(ctx context.Context) (err error) {
 			return nil
 		}
 		digest := m.Annotations[cutoverMarker]
-		if uid != target || m.Annotations[sourceMarker] != c.source || !handoffDigest.MatchString(digest) ||
-			(c.cutover != "" && c.cutover != digest) {
-			return errors.New("missing or changed cutover evidence")
+		source, present := m.Annotations[sourceMarker]
+		if uid != target || !handoffDigest.MatchString(digest) || digest == c.initialCutover {
+			return errors.New("missing or stale cutover evidence")
+		}
+		// Arming the successor removes recovery-source. If we missed the
+		// cutover itself, require a new guard stamp before opening Green.
+		if c.cutover == "" {
+			armed := m.Annotations[armedMarker]
+			if (present && source != c.source) ||
+				(!present && (!c.observedBlue || armed == c.initialArmed || !handoffDigest.MatchString(armed))) {
+				return errors.New("unverified handoff source")
+			}
+		} else if digest != c.cutover || (present && source != c.source && source != target) {
+			return errors.New("changed cutover evidence")
 		}
 		c.cutover = digest
 		phase = "green"

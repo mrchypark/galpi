@@ -88,7 +88,13 @@ func (r managedRhizaRuntime) Execute(ctx context.Context, req rhiza.ExecuteReque
 }
 
 func (r managedRhizaRuntime) Query(ctx context.Context, req rhiza.QueryRequest) (rhiza.QueryResponse, error) {
-	return r.app.Query(ctx, req)
+	resp, err := r.app.Query(ctx, req)
+	if err != nil {
+		// A sealed Blue can no longer serve managed queries. Rhiza's drain
+		// middleware retries a read on Green only for HTTP 503.
+		return resp, errors.Join(errManagedQueryUnavailable, err)
+	}
+	return resp, nil
 }
 
 // ResolveExecute uses the managed Host's retained-original recovery, which
@@ -461,9 +467,8 @@ func resolveManagedRhizaMode() (bool, error) {
 	return true, nil
 }
 
-// openManagedRhizaStore opens the operator-managed in-process runtime and waits
-// until this voter may serve requests. Artifact migrations are applied by the
-// caller after this wait completes.
+// openManagedRhizaStore opens the operator-managed in-process runtime.
+// The caller must complete Migrate before serving requests.
 func openManagedRhizaStore(ctx context.Context) (*rhizaStore, operator.V1Alpha2RuntimeProfile, error) {
 	profile, err := readManagedRuntimeProfile()
 	if err != nil {
@@ -489,8 +494,7 @@ func openManagedRhizaStore(ctx context.Context) (*rhizaStore, operator.V1Alpha2R
 	return store, profile, nil
 }
 
-// guardProbeHandler exposes the operator's authenticated recovery probe on the
-// application's own HTTP listener for embedded guarded deployments.
+// guardProbeHandler reserves Rhiza control routes only on managed hosts.
 func (s *rhizaStore) guardProbeHandler(next http.Handler) http.Handler {
 	if s == nil || !s.managed {
 		return next
@@ -499,7 +503,12 @@ func (s *rhizaStore) guardProbeHandler(next http.Handler) http.Handler {
 	if !ok {
 		return next
 	}
-	return managedruntime.WithGuardProbe(next, runtime.app)
+	// Include multipart framing for a default revision. Bound the aggregate
+	// queued payload per Pod to 256 MiB under the example 1 GiB limit.
+	return managedruntime.WithLiveHandoff(next, runtime.app, managedruntime.LiveHandoffOptions{
+		MaxBodyBytes: 4 << 20,
+		MaxPending:   64,
+	})
 }
 
 func readManagedRuntimeProfile() (operator.V1Alpha2RuntimeProfile, error) {
