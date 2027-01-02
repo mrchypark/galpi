@@ -26,6 +26,8 @@ const artifactHTTPMaxReleaseResponse = 2 << 20
 const artifactHTTPMinMetadataResponse = 2 << 20
 const artifactHTTPMaxPage = 100
 
+var errManagedQueryUnavailable = errors.New("managed query unavailable")
+
 var ErrArtifactHTTPNotFound = errors.New("artifact not found")
 var ErrArtifactHTTPConflict = errors.New("artifact conflict")
 var ErrArtifactHTTPInvalidCursor = errors.New("invalid artifact cursor")
@@ -740,6 +742,9 @@ func artifactHTTPResult(w http.ResponseWriter, e error) bool {
 		return true
 	}
 	s := 502
+	if errors.Is(e, errManagedQueryUnavailable) {
+		s = http.StatusServiceUnavailable
+	}
 	if errors.Is(e, ErrArtifactHTTPNotFound) {
 		s = 404
 	}

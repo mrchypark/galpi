@@ -11,6 +11,7 @@ import (
 type kubeFixture struct {
 	data             map[string]string
 	selector, marker string
+	annotations      map[string]string
 }
 
 func (k *kubeFixture) Get(_ context.Context, path string, out any) error {
@@ -20,8 +21,13 @@ func (k *kubeFixture) Get(_ context.Context, path string, out any) error {
 		data, _ := json.Marshal(k.data)
 		doc = fmt.Sprintf(`{"metadata":{"name":"galpi-sql-handoff","namespace":"ns","uid":"record","resourceVersion":"1"},"data":%s}`, data)
 	case strings.HasSuffix(path, "/services/galpi-sql"):
-		doc = fmt.Sprintf(`{"metadata":{"name":"galpi-sql","namespace":"ns","uid":"svc","annotations":{"%s":"blue","%s":%q}},
-  "spec":{"selector":{"%s":%q,"%s":"0"},"ports":[{"port":8081}]}}`, sourceMarker, cutoverMarker, k.marker, clusterLabel, k.selector, generationLabel)
+		annotations := k.annotations
+		if annotations == nil {
+			annotations = map[string]string{sourceMarker: "blue", cutoverMarker: k.marker}
+		}
+		raw, _ := json.Marshal(annotations)
+		doc = fmt.Sprintf(`{"metadata":{"name":"galpi-sql","namespace":"ns","uid":"svc","annotations":%s},
+  "spec":{"selector":{"%s":%q,"%s":"0"},"ports":[{"port":8081}]}}`, raw, clusterLabel, k.selector, generationLabel)
 	case strings.Contains(path, "/pods?"):
 		doc = fmt.Sprintf(`{"items":[{"metadata":{"namespace":"ns","uid":"pod","labels":{"%s":%q,"%s":"0"}},
   "spec":{"containers":[{"ports":[{"name":"http","containerPort":8081}]}]},
@@ -62,8 +68,47 @@ func TestControllerHandoff(t *testing.T) {
 	if err := c.sync(ctx); err != nil || g.status.Phase != "green" || len(g.hosts) != 1 {
 		t.Fatal("green", err)
 	}
+	k.annotations = map[string]string{cutoverMarker: k.marker}
+	if err := c.sync(ctx); err != nil || len(g.hosts) != 1 {
+		t.Fatal("lost verified Green after arming", err)
+	}
 	k.selector = "blue"
 	if err := c.sync(ctx); err == nil || len(g.hosts) != 0 {
 		t.Fatal("reopened sealed source")
+	}
+}
+
+func TestControllerFirstGreenObservationAfterArming(t *testing.T) {
+	old := strings.Repeat("a", 64)
+	fresh := strings.Repeat("b", 64)
+	k := &kubeFixture{selector: "blue", data: map[string]string{"serviceUID": "svc", "sourceUID": "blue"},
+		annotations: map[string]string{cutoverMarker: old, armedMarker: old}}
+	c := handoffController{api: k, gateway: newGateway(), ns: "ns", service: "galpi-sql", serviceUID: "svc", source: "blue"}
+	if err := c.sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	k.data["phase"], k.data["operation"], k.data["targetUID"] = "drain", strings.Repeat("c", 64), "green"
+	if err := c.sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	k.selector = "green"
+	for _, ann := range []map[string]string{
+		{cutoverMarker: old, armedMarker: fresh},
+		{cutoverMarker: fresh, armedMarker: old},
+		{cutoverMarker: fresh, armedMarker: fresh, sourceMarker: "other"},
+		{cutoverMarker: fresh},
+	} {
+		k.annotations = ann
+		if err := c.sync(t.Context()); err == nil || len(c.gateway.hosts) != 0 {
+			t.Fatal("accepted invalid evidence", ann)
+		}
+	}
+	k.annotations = map[string]string{cutoverMarker: fresh, armedMarker: fresh}
+	if err := c.sync(t.Context()); err != nil || len(c.gateway.hosts) != 1 {
+		t.Fatal(err)
+	}
+	k.annotations[cutoverMarker] = strings.Repeat("d", 64)
+	if err := c.sync(t.Context()); err == nil || len(c.gateway.hosts) != 0 {
+		t.Fatal("accepted changed digest")
 	}
 }

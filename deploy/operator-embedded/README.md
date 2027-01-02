@@ -1,7 +1,7 @@
 # Operator-managed embedded Galpi
 
 This directory contains example manifests for running Galpi as an embedded
-application inside the Rhiza operator's managed HA cluster (Rhiza Core v0.57.0),
+application inside the Rhiza operator's managed HA cluster (Rhiza Core v0.57.1),
 including embedded guarded recovery. Later Rhiza releases can change CRDs,
 RBAC, or guard semantics and must be re-validated before use. Direct local
 single-pod deployments use `deploy/local-example.yaml` instead.
@@ -13,20 +13,20 @@ Preserve the old cluster and export data logically before migration.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.1.8, installed in the same namespace
+- Rhiza operator and CRDs v0.1.12, installed in the same namespace
   as the `RhizaCluster` (the examples use `galpi`). By default the Rhiza
   operator chart watches its release namespace; for multi-namespace installs,
   set `watchNamespaces` (explicit comma-separated namespaces render RBAC and
   `ValidatingAdmissionPolicyBinding` in each listed namespace; `"*"` watches
   all namespaces and requires tenant namespaces to supply their own
   `rhiza-managed-host` ServiceAccount/RBAC), and tune `pollInterval` and
-  `concurrency` as needed. The v0.1.8
+  `concurrency` as needed. The v0.1.12
   chart renders `repository:tag` and has no digest value, so render it and pin
   the operator image to a digest before applying:
 
   ```sh
-  helm template rhiza oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.8 -n galpi --include-crds |
-    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.1.8|ghcr.io/mrchypark/rhiza-operator@sha256:0925789631914b6eb31e2230c8fc27026bf34d0bdf28edaa0385de3811c687db|g" |
+  helm template rhiza oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.12 -n galpi --include-crds |
+    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.1.12|ghcr.io/mrchypark/rhiza-operator@sha256:11547e5aff369a4e54197bc2c2f8711a0a1d5ffda95cee4aeb92b84614dba60e|g" |
     kubectl apply --server-side -f -
   kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
   kubectl -n galpi get deploy rhiza-operator \
@@ -71,7 +71,7 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
 ## Install
 
 1. Copy `runtime-profile.example.json` outside the repository and replace
-   every placeholder. Rhiza Core v0.57.0 uses top-level `WriterImage`, `Service`,
+   every placeholder. Rhiza Core v0.57.1 uses top-level `WriterImage`, `Service`,
    `Policy`, and optional `TmpSizeLimitMiB` fields, supports
    `Storage.objstore_archive_compression: true` with
    `Storage.objstore_archive_inline: true` (`inline-s2-v1`, creation-time only)
@@ -117,19 +117,25 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
      Service receives `rhiza.mrchypark.dev/embedded-guard-armed` after
      authenticated probes confirm quorum.
    - `GET /recovery/probe` without operator authentication returns 403.
+   - Managed `/readyz` checks local Host admission, catch-up and Galpi index
+     readiness. It does not establish quorum. Check the authenticated guard
+     probe and test data requests before upgrading.
    - Writes and linearizable reads through `galpi-sql` succeed.
    - `POST /api/v1/maintenance/peers/<peer>/recover` returns 409. Operator-
      managed clusters use operator recovery instead of peer recovery.
 
 ## Scaling
 
-Apply the v0.1.8 CRDs, operator RBAC and supplemental RBAC first. The
+Apply the v0.1.12 CRDs, operator RBAC and supplemental RBAC first. The
 managed host reads the named Service to check for recovery requests.
 Keep `enable_reconfiguration` enabled. Scale only the RhizaCluster.
 
 ```sh
-kubectl -n galpi scale rhizacluster/galpi --replicas=5
-kubectl -n galpi get rhizacluster galpi -o custom-columns=TARGET:.spec.replicas,OBSERVED:.status.replicas,VOTERS:.status.appliedVoterCount
+uid=$(kubectl -n galpi get svc galpi-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]')
+writer=$(kubectl -n galpi get rhizaclusters -o json |
+  jq -er --arg id "$uid" '.items[] | select(.metadata.uid == $id) | .metadata.name')
+kubectl -n galpi scale rhizacluster/"${writer:?}" --replicas=5
+kubectl -n galpi get rhizacluster "$writer" -o custom-columns=TARGET:.spec.replicas,OBSERVED:.status.replicas,VOTERS:.status.appliedVoterCount
 ```
 
 Wait for all three counts to match and all voters to become Ready before
@@ -146,7 +152,7 @@ Retrieve the current source UID immediately before the request and check the
 annotation value. An empty or stale UID does not request recovery.
 
 ```sh
-uid=$(kubectl -n galpi get rhizacluster galpi -o jsonpath='{.metadata.uid}')
+uid=$(kubectl -n galpi get svc galpi-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]')
 test -n "$uid" || exit 1
 kubectl -n galpi annotate svc galpi-sql \
   "rhiza.mrchypark.dev/recover-source-uid=$uid" --overwrite
@@ -171,15 +177,14 @@ HTTP port can therefore cause an irreversible seal.
   reconcile.
 - Verify the Service selector points to the replacement CR UID and generation
   `0`, application readback through `galpi-sql` returns the pre-recovery
-  data, and direct writes to the sealed source are rejected. Reapply your
-  managed configuration and confirm the selector still points to the
-  replacement rather than the sealed source.
+  data, and direct writes to the sealed source are rejected. Keep the operator-managed selector intact. Do not
+  reapply the bootstrap Service selector after cutover.
 - If the Service is lost after sealing, recreate it under the same name with
   the original source selector and recovery annotation. The controller
   resumes only the original verified seal and reserved target:
 
   ```sh
-  uid=$(kubectl -n galpi get rhizacluster galpi -o jsonpath='{.metadata.uid}')
+  uid=$(kubectl -n galpi get svc galpi-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]')
   test -n "$uid" || exit 1
   kubectl -n galpi apply -f - <<EOF
   apiVersion: v1
@@ -211,12 +216,9 @@ HTTP port can therefore cause an irreversible seal.
 
 ## Optional topologies
 
-- **Non-voting read scale-out (`spec.partitionReaders`)**: For read-heavy
-  deployments where eventual consistency (`refreshIntervalSeconds`) is
-  acceptable (for example, listing or resolving published releases), you can
-  attach `spec.partitionReaders` on the `RhizaCluster` CR to run independent
-  read-only SQLite replicas with local indexes without expanding the write
-  quorum.
+- Galpi does not implement Rhiza's partition projections or route requests to
+  partition readers. Leave `spec.partitionReaders` unset. Enabling that field
+  alone cannot scale Galpi reads.
 - **Persistent volumes (`spec.persistentVolume`)**: Setting
   `spec.persistentVolume` switches writers to a PVC-backed StatefulSet to
   avoid cold-start checkpoint restores on large metadata sets. Persistent
@@ -231,7 +233,63 @@ HTTP port can therefore cause an irreversible seal.
 - `rhizacluster.yaml`: 3-voter embedded Galpi cluster.
 - `service.yaml`: independent client Service for recovery cutover.
 
-## Planned LiveBlueGreen handoff
+## Native LiveBlueGreen
+
+Install the pinned operator and CRD above. Use the operator digest for
+InitImage. Galpi embeds Rhiza Core v0.57.1.
+
+Both Blue and Green must contain the native middleware. Use the external
+gateway for the first upgrade from Galpi v0.26.0. Before a native upgrade,
+route clients to galpi-sql, finish any prior external handoff and confirm
+that galpi-sql-handoff is absent. The operator detects that ConfigMap by
+name. An existing ConfigMap selects the external protocol.
+
+1. Check that all three voters are ready. Keep all /recovery/ paths private.
+   The operator uses the profile admin token for probe, drain, drain-abort
+   and handoff. Do not expose these routes at ingress.
+2. Set `NEXT_IMAGE` to the target digest. Use the atomic patch in step 3 of
+   the external gateway section below. No additional
+   gateway, ServiceAccount or control ConfigMap is required.
+3. During drain, health and readiness probes return 204. Reads run locally.
+   A 503 read waits for Green. Writes wait for the operator to supply Green
+   endpoints. Allow for the 90-second queue deadline and normal service time.
+   Up to 64 queued requests per Pod can carry up to 4 MiB each, including
+   multipart framing. Larger requests can receive 413 during handoff.
+   Use the streaming gateway for large uploads. Do not replay ambiguous writes.
+4. Verify that the Service UID stays the same, the selector points to Green
+   and `recovery-cutover` changes. The operator removes `recovery-source`
+   when it arms Green. In that case check for a new `embedded-guard-armed`
+   value. Check the old cluster's status.retired.successorUID and
+   deploymentCleaned. The operator retains retired Deployments for 48 hours
+   by default. Set spec.provisionalRetentionSeconds to zero to disable
+   automatic deletion. This field also affects provisional retention.
+   Monitor rhiza_operator_retired_deployments_overdue and
+   rhiza_operator_retired_deployments_cleaned_total.
+   With the example's `deletionPolicy: Orphan`, operator v0.1.12 can leave
+   the old PodDisruptionBudget after deleting the Deployment. Check
+   `kubectl -n galpi get pdb --show-labels` against the retired cluster UID.
+   A `CalculateExpectedPodCountFailed` event during deletion can refer to
+   that budget. Check the active writer's budget separately.
+
+Run `python3 scripts/live-handoff-check.py http://127.0.0.1:18164 --native-context CONTEXT --namespace galpi`
+against a disposable cluster with a port forward pinned to Blue. Trigger the
+upgrade after the seed succeeds. Keep Blue until the test finishes. The test
+checks Service cutover evidence and verifies every accepted artifact.
+
+### Verify the successor before another upgrade
+
+Use operator v0.1.12 for [LiveBlueGreen successor tracking](https://github.com/mrchypark/rhiza/pull/670).
+Check that Green records the planned transition from Blue in
+`status.recoveryHistory` and that Blue names Green in `status.retired.successorUID`.
+If the records disagree, stop further upgrades and inspect the operator logs.
+Do not edit recovery evidence or delete the old Deployment to force progress.
+
+```sh
+kubectl -n galpi get rhizaclusters -o custom-columns=NAME:.metadata.name,SUCCESSOR:.status.retired.successorUID,CLEANED:.status.retired.deploymentCleaned
+kubectl -n galpi logs deployment/rhiza-operator --tail=30
+```
+
+## External streaming gateway
 
 Use one temporary gateway for one planned upgrade. It streams the artifact
 and blob APIs over HTTP. It holds both reads and writes while Blue drains
@@ -259,11 +317,16 @@ Keep maintenance, readiness and handoff status endpoints private.
    to galpi-sql before starting the upgrade. Keep galpi-sql under operator
    control. Do not scale or restart the gateway or reapply its ConfigMap.
    Verify that GET /handoff/status reports Phase blue and Uncertain false.
-3. For the initial cluster named galpi, change the strategy and image together.
+3. Find the current writer through the Service selector. After the first
+   upgrade, the active cluster has a generated name. Change the strategy and
+   image together.
 
    ```sh
-   kubectl -n galpi patch rhizacluster galpi --type=json -p "$(
-     kubectl -n galpi get rhizacluster galpi -o json |
+   src=$(kubectl -n galpi get svc galpi-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]')
+   writer=$(kubectl -n galpi get rhizaclusters -o json |
+     jq -er --arg id "$src" '.items[] | select(.metadata.uid == $id) | .metadata.name')
+   kubectl -n galpi patch rhizacluster "${writer:?}" --type=json -p "$(
+     kubectl -n galpi get rhizacluster "$writer" -o json |
        jq -ce --arg id "$src" --arg next "${NEXT_IMAGE:?}" '
        [{op:"test",path:"/metadata/uid",value:$id},
         {op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},

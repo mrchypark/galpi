@@ -88,9 +88,10 @@ counts in Prometheus text format. Probe and metrics requests are excluded.
 `galpi_metadata_stats_up` reports whether the metadata counts were read
 successfully.
 
-### Rhiza Core v0.57.0 and operator-managed deployments
+### Rhiza Core v0.57.1 and operator-managed deployments
 
 Use fresh local directories and archive prefixes for new clusters.
+For native LiveBlueGreen, use the matching Core and operator revisions in the deployment guide.
 
 Direct local single-pod deployments use `deploy/local-example.yaml`.
 Operator-managed HA deployments and embedded guarded recovery use the
