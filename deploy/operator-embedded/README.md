@@ -13,28 +13,38 @@ Preserve the old cluster and export data logically before migration.
 
 ## Prerequisites
 
-- Rhiza operator and CRDs v0.1.12, installed in the same namespace
+- Rhiza operator and CRDs v0.1.13. Install the operator in the same namespace
   as the `RhizaCluster` (the examples use `galpi`). By default the Rhiza
   operator chart watches its release namespace; for multi-namespace installs,
   set `watchNamespaces` (explicit comma-separated namespaces render RBAC and
   `ValidatingAdmissionPolicyBinding` in each listed namespace; `"*"` watches
   all namespaces and requires tenant namespaces to supply their own
   `rhiza-managed-host` ServiceAccount/RBAC), and tune `pollInterval` and
-  `concurrency` as needed. The v0.1.12
-  chart renders `repository:tag` and has no digest value, so render it and pin
-  the operator image to a digest before applying:
+  `concurrency` as needed. Run these commands from `deploy/operator-embedded`
+  with Bash, Helm, jq and kubectl after creating the target namespace. The chart renders `repository:tag`.
+  Include the digest from the example profile in the tag so Kubernetes
+  pulls the same immutable image for the operator and new init containers.
 
   ```sh
-  helm template rhiza oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.12 -n galpi --include-crds |
-    sed "s|ghcr.io/mrchypark/rhiza-operator:v0.1.12|ghcr.io/mrchypark/rhiza-operator@sha256:11547e5aff369a4e54197bc2c2f8711a0a1d5ffda95cee4aeb92b84614dba60e|g" |
-    kubectl apply --server-side -f -
+  set -eo pipefail
+  digest=$(jq -er '.InitImage | capture("^ghcr[.]io/mrchypark/rhiza-operator@(?<digest>sha256:[0-9a-f]{64})$").digest' runtime-profile.example.json)
+  manifest=$(helm template rhiza oci://ghcr.io/mrchypark/charts/rhiza-operator --version 0.1.13 -n galpi --include-crds \
+    --set-string "image.tag=v0.1.13@${digest}")
+  kubectl apply --server-side --dry-run=server -f - <<<"$manifest"
+  kubectl apply --server-side -f - <<<"$manifest"
   kubectl -n galpi rollout status deployment/rhiza-operator --timeout=180s
-  kubectl -n galpi get deploy rhiza-operator \
-    -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+  image=$(kubectl -n galpi get deploy rhiza-operator -o jsonpath='{.spec.template.spec.containers[0].image}')
+  test "$image" = "ghcr.io/mrchypark/rhiza-operator:v0.1.13@${digest}"
   ```
 
-  The final image reference must contain `@sha256:`. Do not use the chart's
-  mutable tag with the operator's privileged RBAC.
+  If the dry run reports a CRD ownership conflict, stop and reconcile the
+  schema through the existing CRD manager before applying the chart.
+
+  For existing clusters, update the CRDs and chart RBAC with the operator.
+  Keep the immutable runtime Secret and the active Service selector intact.
+  The chart grants the operator `get`, `create` and `delete` on
+  `poddisruptionbudgets.policy`. Keep PDB management enabled by default.
+  Before a downgrade, review the [operator rollback requirements](https://github.com/mrchypark/rhiza/blob/operator/v0.1.13/deploy/operator/README.md).
 
   The chart also installs a `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`,
   Kubernetes 1.30+) that blocks direct `spec.replicas` changes on Rhiza-managed
@@ -126,7 +136,7 @@ narrowing when guarded recovery will create `rhiza-dr-*` targets.
 
 ## Scaling
 
-Apply the v0.1.12 CRDs, operator RBAC and supplemental RBAC first. The
+Apply the v0.1.13 CRDs, operator RBAC and supplemental RBAC first. The
 managed host reads the named Service to check for recovery requests.
 Keep `enable_reconfiguration` enabled. Scale only the RhizaCluster.
 
@@ -239,8 +249,8 @@ HTTP port can therefore cause an irreversible seal.
 
 ## Native LiveBlueGreen
 
-Install the pinned operator and CRD above. Use the operator digest for
-InitImage. Galpi embeds Rhiza Core v0.57.1.
+Install the pinned operator and CRD above. The example profile pins
+`InitImage` for new clusters. Galpi embeds Rhiza Core v0.57.1.
 
 Both Blue and Green must contain the native middleware. Use the external
 gateway for the first upgrade from Galpi v0.26.0. Before a native upgrade,
@@ -269,11 +279,11 @@ name. An existing ConfigMap selects the external protocol.
    automatic deletion. This field also affects provisional retention.
    Monitor rhiza_operator_retired_deployments_overdue and
    rhiza_operator_retired_deployments_cleaned_total.
-   With the example's `deletionPolicy: Orphan`, operator v0.1.12 can leave
-   the old PodDisruptionBudget after deleting the Deployment. Check
-   `kubectl -n galpi get pdb --show-labels` against the retired cluster UID.
-   A `CalculateExpectedPodCountFailed` event during deletion can refer to
-   that budget. Check the active writer's budget separately.
+   Operator v0.1.13 binds new PodDisruptionBudgets to their workloads.
+   After retention expires, check `kubectl -n galpi get pdb --show-labels`.
+   The retired writer's PDB should disappear with its Deployment, including
+   a matching legacy budget created with `deletionPolicy: Orphan`.
+   The active writer should retain its PDB with `maxUnavailable: 1`.
 
 Run `python3 scripts/live-handoff-check.py http://127.0.0.1:18164 --native-context CONTEXT --namespace galpi`
 against a disposable cluster with a port forward pinned to Blue. Trigger the
@@ -282,7 +292,6 @@ checks Service cutover evidence and verifies every accepted artifact.
 
 ### Verify the successor before another upgrade
 
-Use operator v0.1.12 for [LiveBlueGreen successor tracking](https://github.com/mrchypark/rhiza/pull/670).
 Check that Green records the planned transition from Blue in
 `status.recoveryHistory` and that Blue names Green in `status.retired.successorUID`.
 If the records disagree, stop further upgrades and inspect the operator logs.
