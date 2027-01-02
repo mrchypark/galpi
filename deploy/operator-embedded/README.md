@@ -230,3 +230,61 @@ HTTP port can therefore cause an irreversible seal.
 - `guard-only-rbac.yaml`: guard controller and managed-host permissions.
 - `rhizacluster.yaml`: 3-voter embedded Galpi cluster.
 - `service.yaml`: independent client Service for recovery cutover.
+
+## Planned LiveBlueGreen handoff
+
+Use one temporary gateway for one planned upgrade. It streams the artifact
+and blob APIs over HTTP. It holds both reads and writes while Blue drains
+and Green starts. Allow at least 180 seconds plus normal request time at the
+client and ingress. The queue holds 128 concurrent requests. Overflow and
+wait expiry return 503. A gateway Pod failure interrupts requests.
+Keep maintenance, readiness and handoff status endpoints private.
+
+1. Start with a healthy three-voter cluster and its original galpi-sql
+   Service. Use an image built from this revision for the gateway. Set
+   GATEWAY_IMAGE and NEXT_IMAGE to immutable image references. Check the
+   current namespace and context before running these commands.
+
+   ```sh
+   svc=$(kubectl -n galpi get svc galpi-sql -o jsonpath='{.metadata.uid}')
+   src=$(kubectl -n galpi get svc galpi-sql -o jsonpath='{.spec.selector.rhiza\.mrchypark\.dev/cluster-uid}')
+   sed -e "s/<service-uid>/$svc/g" -e "s/<cluster-uid>/$src/g" \
+       -e "s|<gateway-image>|${GATEWAY_IMAGE:?}|" handoff.yaml |
+     kubectl create -f -
+   kubectl -n galpi wait --for=condition=Ready pod/galpi-handoff --timeout=120s
+   ```
+
+2. Route all artifact and blob traffic to galpi-handoff:8081. Preserve the
+   original Host and authorization headers. Drain existing direct connections
+   to galpi-sql before starting the upgrade. Keep galpi-sql under operator
+   control. Do not scale or restart the gateway or reapply its ConfigMap.
+   Verify that GET /handoff/status reports Phase blue and Uncertain false.
+3. For the initial cluster named galpi, change the strategy and image together.
+
+   ```sh
+   kubectl -n galpi patch rhizacluster galpi --type=json -p "$(
+     kubectl -n galpi get rhizacluster galpi -o json |
+       jq -ce --arg id "$src" --arg next "${NEXT_IMAGE:?}" '
+       [{op:"test",path:"/metadata/uid",value:$id},
+        {op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},
+        {op:"add",path:"/metadata/annotations",value:((.metadata.annotations//{})+
+          {"rhiza.mrchypark.dev/upgrade-strategy":"LiveBlueGreen"})},
+        {op:"replace",path:"/spec/workload/podTemplate/spec/containers/0/image",value:$next}]'
+   )"
+   ```
+
+4. Monitor Phase, Pending and InFlight. The gateway acknowledges drain only
+   after admitted requests finish. An ambiguous mutation blocks acknowledgement.
+   Investigate the original operation and operator state before recovery.
+   Never forge an acknowledgement or replay a write automatically.
+5. After Phase green, verify the Service endpoints and read back committed
+   data. Route traffic back to galpi-sql. Wait for Pending and InFlight to
+   reach zero before removing the gateway. Keep the handoff ConfigMap until
+   the operator has completed the operation.
+
+For a disposable workspace, forward the gateway Service to localhost:18164.
+Run `python3 scripts/live-handoff-check.py http://127.0.0.1:18164 --seconds 85`
+from the repository root. Start step 3 after the seed succeeds. Verify that
+the run spans both phases and Queued increases. The script creates test
+artifacts and checks their revisions and bodies. Delete the disposable
+environment after the test.
