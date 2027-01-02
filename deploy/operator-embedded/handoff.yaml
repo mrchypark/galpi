@@ -1,0 +1,84 @@
+# One gateway owns admission for one LiveBlueGreen operation.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: galpi-sql-handoff, namespace: galpi}
+data:
+  serviceUID: "<service-uid>"
+  sourceUID: "<cluster-uid>"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: galpi-handoff, namespace: galpi}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: galpi-handoff-control, namespace: galpi}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [galpi-sql-handoff]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: galpi-handoff-control, namespace: galpi}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: galpi-handoff-control}
+subjects:
+  - {kind: ServiceAccount, name: galpi-handoff, namespace: galpi}
+  - {kind: ServiceAccount, name: rhiza-operator, namespace: galpi}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: galpi-handoff, namespace: galpi}
+rules:
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [galpi-sql]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: galpi-handoff, namespace: galpi}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: galpi-handoff}
+subjects:
+  - {kind: ServiceAccount, name: galpi-handoff, namespace: galpi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: galpi-handoff, namespace: galpi}
+spec:
+  selector: {app: galpi-handoff}
+  ports:
+    - {name: http, port: 8081, targetPort: 8080}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: galpi-handoff
+  namespace: galpi
+  labels: {app: galpi-handoff}
+spec:
+  serviceAccountName: galpi-handoff
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: gateway
+      image: <gateway-image>
+      args: [handoff]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      env:
+        - name: POD_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+        - {name: SERVICE_UID, value: "<service-uid>"}
+        - {name: SOURCE_UID, value: "<cluster-uid>"}
+      readinessProbe:
+        httpGet: {path: /readyz, port: 8080}
+        periodSeconds: 2
