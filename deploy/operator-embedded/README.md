@@ -149,7 +149,8 @@ runtime profile pinned and avoid manual Pod replacement.
 ### Manual request
 
 Retrieve the current source UID immediately before the request and check the
-annotation value. An empty or stale UID does not request recovery.
+annotation value. Record the source cluster name and UID before requesting
+recovery. Keep both with the recovery evidence in case the Service is lost.
 
 ```sh
 uid=$(kubectl -n galpi get svc galpi-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]')
@@ -181,12 +182,15 @@ HTTP port can therefore cause an irreversible seal.
   reapply the bootstrap Service selector after cutover.
 - If the Service is lost after sealing, recreate it under the same name with
   the original source selector and recovery annotation. The controller
-  resumes only the original verified seal and reserved target:
+  resumes only the original verified seal and reserved target. Set
+  `SOURCE_CLUSTER` and `SOURCE_UID` from the preserved source record for
+  this operation. Stop if either value is unknown. The source can be a
+  previous `rhiza-dr-*` successor.
 
   ```sh
-  uid=$(kubectl -n galpi get svc galpi-sql -o json | jq -er '.spec.selector["rhiza.mrchypark.dev/cluster-uid"]')
-  test -n "$uid" || exit 1
-  kubectl -n galpi apply -f - <<EOF
+  uid=$(kubectl -n galpi get rhizacluster "${SOURCE_CLUSTER:?}" -o jsonpath='{.metadata.uid}') || exit 1
+  test "$uid" = "${SOURCE_UID:?}" || exit 1
+  kubectl -n galpi create -f - <<EOF
   apiVersion: v1
   kind: Service
   metadata:
